@@ -5,12 +5,13 @@ Booking and automatic timekeeping for one shared AI-coding workstation in a clas
 | Part | What it is | Where it lives |
 |---|---|---|
 | Booking page | `index.html`, `app.js`, `style.css` (plain HTML/JS) | GitHub Pages, this public repo |
+| Teacher admin page | `admin.html`, `admin.js` (same look, for your phone) | GitHub Pages, same repo; signed in with a passcode |
 | Backend | `backend/Code.gs` (Google Apps Script) + a Google Sheet | Your Google account, private |
 | Kiosk agent | `agent/` (Python 3.11+, standard library only) | The classroom Windows laptop, at `C:\kiosk` |
 
-The **Google Sheet is the admin console**: roster, bookings, blocked days, config, and the usage log. There is no separate admin page.
+The **Google Sheet is the database**: roster, bookings, blocked days, config, and the usage log. Day-to-day teacher actions (class time ran over, move a booking, cancel, block a day) are on the **teacher admin page**, `admin.html` ([§4.1](#41-teacher-admin-page)); the Sheet and its Timeshare menu keep working as the fallback.
 
-> **Placeholders used below.** Replace anything in `CAPS-WITH-DASHES`: `YOUR-GITHUB-USERNAME`, your web-app `/exec` URL, your class code, and your agentKey. Never commit real student data, the class code, the agentKey, or the passcode. If one ever reaches git history, rotate all three (§ [Rotating secrets](#rotating-secrets)).
+> **Placeholders used below.** Replace anything in `CAPS-WITH-DASHES`: `YOUR-GITHUB-USERNAME`, your web-app `/exec` URL, your class code, and your agentKey. Never commit real student data, the class code, the agentKey, the kiosk passcode, or the admin passcode. If one ever reaches git history, rotate them all (§ [Rotating secrets](#rotating-secrets)).
 
 ---
 
@@ -24,6 +25,7 @@ The **Google Sheet is the admin console**: roster, bookings, blocked days, confi
 6. [Dress rehearsal (before the first class)](#6-dress-rehearsal-before-the-first-class)
 7. [Teacher operations](#7-teacher-operations)
 8. [For developers](#8-for-developers)
+9. [Going live with rev 1.12](#9-going-live-with-rev-112)
 
 ---
 
@@ -66,7 +68,8 @@ Delete the hello-world project afterwards.
    - creates the tabs **Roster, Bookings, Blocked, Log, Config** with the exact column headers,
    - formats every date column as **Plain text** (so Google Sheets can't turn `2026-11-09` into a date and break comparisons),
    - sets the Sheet's timezone to `SCHOOL_TZ` and warns you if the script timezone differs,
-   - fills **Config** with a random `classCode` and `agentKey` if they're empty, and adds an unticked `requireClassCode` checkbox (students aren't asked for the code until you tick it).
+   - fills **Config** with a random `classCode` and `agentKey` if they're empty, and adds an unticked `requireClassCode` checkbox (students aren't asked for the code until you tick it),
+   - adds the rev 1.12 columns (`movedFrom` in Bookings, `detail` in Log, `adminPasscode` in Config) and formats them as Plain text.
 
    It is safe to run again; it never deletes data.
 6. Reload the Sheet. A **Timeshare** menu appears (Cancel selected booking + email student · Block a date… · Cancel all bookings for a date… · Check roster · Run setup()).
@@ -88,7 +91,9 @@ Delete the hello-world project afterwards.
 - Full names and emails never leave the Sheet.
 - When you've filled it in, run **Timeshare → Check roster**. It lists any row the booking page skips, and why.
 
-**Config** has row 2 = `classCode`, `agentKey`, `requireClassCode`, `blockAName`, `blockBName`. Leave `agentKey` as the random value; you'll copy it into the laptop's `config.json`.
+**Config** has row 2 = `classCode`, `agentKey`, `requireClassCode`, `blockAName`, `blockBName`, `adminPasscode`. Leave `agentKey` as the random value; you'll copy it into the laptop's `config.json`.
+
+- `adminPasscode`: the passcode for the teacher admin page ([§4.1](#41-teacher-admin-page)). You type it; blank means the admin page is switched off. Use **at least 6 characters**, and preferably not the kiosk passcode (that one is typed in front of the class). Changing it signs every device out.
 
 - `blockAName` / `blockBName` (optional): your names for the 7:30 class and the 1:00 class, e.g. `CD` and `EF`. The booking page, the kiosk and the emails then say *CD* instead of *Block A*, and the Roster `class` column (and the Blocked tab) can use them. Blank = *Block A* / *Block B*. A Sheet set up before these columns existed: run `setup()` again to add the headers, then type the names in row 2.
 
@@ -99,7 +104,7 @@ Delete the hello-world project afterwards.
 ### 2.3 Deploy once
 
 1. **Deploy → New deployment → Web app**, with **Execute as: Me** and **Who has access: Anyone**. Click **Deploy**.
-2. Copy the **Web app URL** (`https://script.google.com/macros/s/…/exec`). This is your **EXEC URL**; you'll paste it in two places (`app.js` and the laptop's `config.json`).
+2. Copy the **Web app URL** (`https://script.google.com/macros/s/…/exec`). This is your **EXEC URL**; you'll paste it in two places (`exec-url.js` and the laptop's `config.json`).
 
 > **Updating the code later:** paste the new `Code.gs`, then **Deploy → Manage deployments → ✏️ (edit) → Version: New version → Deploy**. **Never** click *New deployment* again: that makes a new URL, and the booking page and kiosk would keep calling the old one. Saving the code alone does not change what the web app runs.
 >
@@ -211,7 +216,72 @@ The **Log** tab must contain exactly **one** `test-evt-0001` row. A wrong key is
 post '{"action":"events","agentKey":"wrong","events":[]}'   # → "error":"auth"
 ```
 
-### 3.6 Clean up before students start booking
+### 3.6 Teacher admin API (rev 1.12)
+
+These need the rev 1.12 backend deployed, `setup()` re-run, and a passcode typed into Config `adminPasscode` ([§4.1](#41-teacher-admin-page)). Same fake students as above.
+
+> Five wrong passcodes in a row lock admin sign-in for 10 minutes, for everyone. If you see `"error":"locked"`, wait it out.
+
+Sign in and keep the token (it lasts 12 hours):
+
+```bash
+PASS='PASTE-ADMIN-PASSCODE'
+TOKEN=$(post "{\"action\":\"adminLogin\",\"passcode\":\"$PASS\",\"remember\":false}" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+adm() { post "{\"action\":\"admin\",\"op\":\"$1\",\"token\":\"$TOKEN\"${2:+,$2}}"; }
+adm view | head -c 300        # → {"ok":true,"serverTime":…  (10 days: 5 back, 5 ahead)
+post '{"action":"admin","op":"view","token":"nope"}'    # → "error":"auth"
+```
+
+**Lose slots.** Book two fake students back to back, then lose the first one's slot:
+
+```bash
+book rT3 "$D2" B 1
+book rT1 "$D2" L 1     # a second booking, in Lunch, to move later
+adm losePreview "\"date\":\"$D2\",\"class\":\"B\",\"from\":1,\"to\":1"
+```
+
+Expect a plan with one move (Test Charlie, slot 1 → slot 2), `"unplaced":[]` and a `planId`. Nothing has changed yet. Apply it with that `planId`:
+
+```bash
+PLAN='PASTE-THE-planId'
+adm loseApply "\"date\":\"$D2\",\"class\":\"B\",\"from\":1,\"to\":1,\"reason\":\"Test lecture\",\"planId\":\"$PLAN\""
+```
+
+Expect `"applied":true,"emailsFailed":0`. Check: the Bookings row now has slot `2` and `movedFrom` = `<D2>|B|1`; the Blocked tab gained a row for D2 / B / 1; the Log tab gained `lost_slots` and `moved` rows; a "slot moved" email arrived, and its cancel link still works. Run the same `loseApply` again: `"error":"plan_changed"` with an empty plan, and nothing new in the Sheet.
+
+**Move, with swap.** `ID1` is the `id` of Test Charlie's row in Bookings:
+
+```bash
+ID1='PASTE-BOOKING-ID'
+adm move "\"bookingId\":\"$ID1\",\"from\":{\"date\":\"$D2\",\"class\":\"B\",\"slot\":2},\"to\":{\"date\":\"$D2\",\"class\":\"B\",\"slot\":5}"   # → "moved":true
+adm move "\"bookingId\":\"$ID1\",\"from\":{\"date\":\"$D2\",\"class\":\"B\",\"slot\":2},\"to\":{\"date\":\"$D2\",\"class\":\"B\",\"slot\":6}"   # stale "from" → "error":"changed"
+adm move "\"bookingId\":\"$ID1\",\"from\":{\"date\":\"$D2\",\"class\":\"B\",\"slot\":5},\"to\":{\"date\":\"$D2\",\"class\":\"L\",\"slot\":1}"   # Test Alpha is there → "error":"taken"
+adm move "\"bookingId\":\"$ID1\",\"from\":{\"date\":\"$D2\",\"class\":\"B\",\"slot\":5},\"to\":{\"date\":\"$D2\",\"class\":\"A\",\"slot\":1}"   # another class's block → "error":"wrong_block"
+```
+
+(A swap needs both students to be allowed in each other's block, so try `"swap":true` with two students of the same class.)
+
+**Makeup, cancel, forgive:**
+
+```bash
+adm makeup "\"rosterId\":\"rT3\",\"date\":\"$D2\",\"class\":\"B\",\"slot\":3"   # a 2nd booking that day → "ok":true (email says "Your teacher added this booking.")
+adm makeup "\"rosterId\":\"rT3\",\"date\":\"$D2\",\"class\":\"B\",\"slot\":3"   # → "error":"slot_taken"
+adm cancel "\"bookingId\":\"$ID1\""                                                # → "cancelled":1,"emailSent":true
+adm cancel "\"bookingId\":\"$ID1\""                                                # → "error":"not_booked"
+adm forgive "\"bookingId\":\"$ID1\",\"status\":\"done\""                             # not a no-show → "error":"not_no_show"
+```
+
+**Block and unblock:**
+
+```bash
+adm block "\"date\":\"$D5\",\"class\":\"A\",\"reason\":\"Test trip\""    # → "affected":[…] (the booked rows it covers; none are cancelled)
+adm unblock "\"date\":\"$D5\",\"class\":\"A\",\"slot\":2"              # a wider block covers it → "error":"wider","level":"block"
+adm unblock "\"date\":\"$D5\",\"class\":\"A\""                          # → "cleared":1 (the Blocked row's cells are blanked, the row stays)
+```
+
+**Schedule and events:** `curl -sL "$EXEC?action=schedule"` now shows `"movedFrom":{…}` on a moved booking, and, for today's slots that have ended, `"status":"past"` with `"displayName"` and `"outcome"` (`used` / `no-show` / `missed`). The kiosk's key can't do admin ops: `post "{\"action\":\"admin\",\"op\":\"view\",\"token\":\"$KEY\"}"` → `"error":"auth"`.
+
+### 3.7 Clean up before students start booking
 
 While nobody is booking yet, delete the test rows from **Bookings**, **Blocked** and **Log**, and the `rT1`–`rT3` rows from **Roster**. (During real use you never delete Bookings rows; see [the edit contract](#the-sheet-edit-contract).)
 
@@ -220,18 +290,48 @@ While nobody is booking yet, delete the test rows from **Bookings**, **Blocked**
 ## 4. Booking page on GitHub Pages
 
 1. On GitHub, create a **public** repository named `terminaltimeshare` and push this folder to it.
-2. Edit the top of `app.js`, commit and push:
+2. Edit `exec-url.js`, commit and push:
 
    ```js
    const EXEC_URL = 'https://script.google.com/macros/s/PASTE-YOUR-DEPLOYMENT-ID/exec';
    ```
 
-   The URL is public by design; anyone can already read the schedule.
+   The URL is public by design; anyone can already read the schedule. The booking page, the admin page and `backend/deploy.js` all read it from this one file (before rev 1.12 it sat at the top of `app.js`).
 3. In the repo, go to **Settings → Pages**: *Source: Deploy from a branch*, *Branch: `main`*, folder `/ (root)`. Save.
 4. After a minute the page is live at `https://YOUR-GITHUB-USERNAME.github.io/terminaltimeshare/`. This must match `SPA_URL` in `Code.gs`. If it doesn't, fix `SPA_URL` and redeploy a **new version** (§2.3).
 5. Post the page URL next to the machine (plus the class code, if you've ticked `requireClassCode`).
 
 Check it on a phone. The grid shows the next 5 school days; book a test slot with a test student, cancel it from the email link, and confirm "Booked, but the email didn't send" never appears.
+
+Today's slots that have ended show who had them and what happened: **Used**, **No-show**, or **Missed** (nobody started it and no no-show fired, e.g. the kiosk was paused in teacher mode). A booking you moved shows "moved from …".
+
+### 4.1 Teacher admin page
+
+The admin page is `admin.html`, next to the booking page: `https://YOUR-GITHUB-USERNAME.github.io/terminaltimeshare/admin.html`. It isn't linked from the booking page, but its code is public like the rest of the repo: **the passcode is what protects it**.
+
+One-time setup:
+
+1. Make sure the rev 1.12 backend is deployed ([§2.3](#23-deploy-once)).
+2. In the Apps Script editor, run **`setup`** once more (or **Timeshare → Run setup()** in the Sheet). It adds the `adminPasscode` column to **Config** (and `movedFrom` / `detail` to Bookings / Log). It never deletes data.
+3. In the **Config** tab, type a passcode into the cell under `adminPasscode` (row 2). At least 6 characters; letters and digits both work, and a leading zero is kept.
+4. On your phone, open `…/admin.html`, type the passcode, tick **Remember this device** (you stay signed in for 30 days), and tap **Sign in**. Add the page to your home screen or bookmarks.
+5. On the kiosk laptop, or any shared computer, leave **Remember** unticked: you're signed out when the tab closes.
+
+What it does (the page shows one day at a time, from 5 school days back to the end of the booking window):
+
+| You want to… | On the admin page |
+|---|---|
+| Class time ate some slots (or will) | The block's **Lose slots…** → first and last lost slot, a reason → **Preview** → check who moves where → confirm. The slots are blocked and each booking slides later in the same order; whoever doesn't fit goes to the first open slot of the same block on the next school day they have nothing booked. Each moved student gets an email. |
+| Move one booking, or swap two | Tap the booking → **Move…** → tap the new slot (other days too; slots it can't go to are dimmed) → confirm. Tapping a slot someone else holds offers a swap. |
+| Give a student extra time | Tap an open slot → **Add makeup booking…** → pick the student. The one exception to 1 booking per day. |
+| Cancel a booking | Tap it → **Cancel + email**. |
+| Forgive a no-show | Tap it → **Forgive → mark done** (day stays used) or **→ cancel** (they can book again that day). |
+| Block a day or a block | **Block day** / **Block this block**. If bookings are in the way it lists them and offers **Cancel them and email** or **Leave them**. |
+| Unblock | **Unblock day** / **Unblock** on the block / tap a blocked slot → **Unblock this slot**. Nobody who was moved is moved back. |
+
+Every action that emails students tells you who gets what before you confirm, and afterwards says if an email failed. **Sign out** forgets the passcode on that device only; to sign out everywhere, change `adminPasscode` in the Sheet.
+
+Five wrong passcodes lock sign-in for 10 minutes (for everyone, since the backend can't tell devices apart). The Sheet and its Timeshare menu work throughout.
 
 ---
 
@@ -318,25 +418,44 @@ Re-add the test students (`addTestStudents`), then check off each item (SPEC §1
 - [ ] Lunch: a test student from the *other* class books a Lunch slot; the kiosk arms at 10:35, shows them as RESERVED at their slot, and the walk-up list shows every student.
 - [ ] Put a wrong `agentKey` in `config.json` and restart: **EVENTS FAILING — check agentKey** appears. Put it back.
 
-Clean up the test rows afterwards (§3.6).
+Rev 1.12 (SPEC §11.5), with the admin page open on your phone:
+
+- [ ] **Sign in / remember / sign out:** a wrong passcode is refused; the right one with **Remember** ticked survives closing the tab; **Sign out** returns to the sign-in box.
+- [ ] **Lose slots from the phone:** book two test students in neighbouring slots of the test block. On the admin page, **Lose slots…** for the first one's slot and the one before it → the preview lists both moves → confirm. Within 30 s the kiosk shows the new order (the lost slots read Blocked, the moved tiles say **MOVED**), each "slot moved" email arrives, and the cancel link in one of them still cancels that booking.
+- [ ] **Ended tiles:** after a used slot, a no-show and an untouched booking have ended, the kiosk tiles and the booking page show the names with **USED / NO-SHOW / MISSED**.
+- [ ] **Teacher mode is the pause:** enter the passcode on the kiosk during a booked slot and wait out the slot. Re-arm: the tile reads **MISSED**, not NO-SHOW, and no `no_show` row is in the Log.
+- [ ] **Start re-fetch:** while the kiosk shows RESERVED for student 1, move student 2 into that slot from the admin page (swap), then tap **Start my session** right away. The screen says "Checking the schedule…" and re-renders for student 2 instead of starting.
+- [ ] **Move with swap**, **makeup booking**, **block a day and cancel its bookings**, **unblock**: each from the phone, checking the Sheet's Bookings / Blocked / Log tabs after each.
+- [ ] **Booking page:** a slot whose session has started reads **In use — name**; a no-show's reads **Released**; a moved booking shows "moved from …".
+
+Clean up the test rows afterwards (§3.7).
 
 ---
 
 ## 7. Teacher operations
 
+Use the **admin page** first ([§4.1](#41-teacher-admin-page)); the Sheet menu and hand edits below are the fallback.
+
+### When class time runs over
+
+- **Unplanned (a lecture ran long):** when the content starts, type the passcode on the kiosk. That's teacher mode, and it is also the pause: no no-shows fire while it's on. Re-arm when you're done. Afterwards (even the next morning) open the admin page and **Lose slots…** for the slots you lost: everyone booked in them moves later, in order, and gets an email.
+- **Forgot to pause?** Lose slots also excuses the no-shows the kiosk fired in those slots: those bookings move like the rest.
+- **A student had already started** when you took over: their booking is `done`, so it doesn't move. Give them a **makeup booking** if they were cut short.
+- **Planned ahead ("Tuesday 1:00–1:30 quiz"):** Lose slots for those slots in advance. They show as Blocked so nobody books them, and anyone already there moves later.
+
 ### The Sheet edit contract
 
-- **Bookings:** edit cell *values* only (the status, never the ids) and prefer the **Timeshare** menu for cancels. **Never sort, insert, or delete rows in Bookings.**
-- **Blocked:** append-only. Add rows (use **Block a date…**); don't rearrange.
+- **Bookings:** edit cell *values* only (the status, never the ids) and prefer the admin page or the **Timeshare** menu for cancels and moves. **Never sort, insert, or delete rows in Bookings.** Moving a booking by hand (editing its `date` / `slot`) sends no email and doesn't check the target is free; if two bookings end up in one slot, the admin page flags it with ⚠.
+- **Blocked:** append-only. Add rows (use **Block a date…** or the admin page); don't rearrange. The admin page's Unblock blanks a row's cells; it never deletes rows.
 - **Roster / Config:** edit freely.
 
 ### Everyday tasks
 
 | Situation | What to do |
 |---|---|
-| Force-end a session | Type the passcode on the kiosk (the pill's **Teacher** button during a session). The booking is marked `done` with the real minutes. Press **Re-arm kiosk** when finished; teacher mode also ends by itself when the next block arms. |
-| Forgive a wrong no-show | Set the row's status to **`done`** (day stays used, mark cleared) or **`cancelled`** (student can rebook today). **Never set it back to `booked`**: the kiosk would immediately fire the no-show again. |
-| Cancel one booking | Select its row in Bookings → **Timeshare → Cancel selected booking + email student**. |
+| Force-end a session | Type the passcode on the kiosk (the pill's **Teacher** button during a session). The real minutes go in the Log (the booking is already `done` from the moment it started). Press **Re-arm kiosk** when finished; teacher mode also ends by itself when the next block arms. |
+| Forgive a wrong no-show | Admin page: tap it → **Forgive**. By hand: set the row's status to **`done`** (day stays used, mark cleared) or **`cancelled`** (student can rebook today). **Never set it back to `booked`** in the same slot: the kiosk would immediately fire the no-show again. |
+| Cancel one booking | Admin page: tap it → **Cancel + email**. Or select its row in Bookings → **Timeshare → Cancel selected booking + email student**. |
 | Day off / substitute / no-AI day | **Timeshare → Block a date…** (blank class = whole day). It lists that date's bookings and offers to cancel and email them all in one step. Blocking never silently cancels. The kiosk stays dormant on a blocked day. |
 | Block one block or one slot | Same menu, with a block: your class name (or `A`/`B`) or `Lunch`, and optionally a slot number (1–6, or 1–2 for Lunch). |
 | A student is missing from the name list | **Timeshare → Check roster**. It names the row and what's wrong (usually the `class` or `active` column). |
@@ -348,9 +467,10 @@ Clean up the test rows afterwards (§3.6).
 
 - **classCode:** edit Config. Takes effect immediately; post the new one.
 - **agentKey:** put a new random value in Config **and** in the laptop's `config.json`, then restart the agent.
-- **passcode:** edit `config.json` on the laptop, then restart the agent.
+- **passcode** (kiosk): edit `config.json` on the laptop, then restart the agent.
+- **adminPasscode:** edit Config. Takes effect immediately and signs out every device.
 
-Rotate all three if `config.json` might have been seen (e.g. someone killed the agent via Task Manager), or if any secret or roster data ever reached git history. Deleting it from git doesn't remove it from history.
+Rotate the first three if `config.json` might have been seen (e.g. someone killed the agent via Task Manager), or if any secret or roster data ever reached git history. Deleting it from git doesn't remove it from history.
 
 ### Semester reset
 
@@ -390,7 +510,7 @@ node backend/test/deploy_test.js         # backend/deploy.js helpers (offline)
 - runs both offline test files, and stops if either fails,
 - downloads the live project, and keeps the `SCHOOL_TZ`, `SPA_URL` and `MAIL_NAME` lines from the live `Code.gs`. Your settings never go in git, so set them in the online editor once,
 - uploads the new `Code.gs` (plus the project's other files, unchanged),
-- moves the deployment in `app.js`'s `EXEC_URL` to a new version, described `git <commit>`. The URL stays the same,
+- moves the deployment in `exec-url.js`'s `EXEC_URL` to a new version, described `git <commit>`. The URL stays the same,
 - checks that the web app answers, and prints how many students it shows.
 
 What it doesn't do:
@@ -399,6 +519,29 @@ What it doesn't do:
 - **Keep other online edits.** Any change made in the online editor other than those three lines is overwritten, as a paste would.
 - **Approve new permissions.** If a change starts using a new Google service, open the editor and run any function once to approve it. Until then, the web app returns an authorization error.
 
-- `agent/core.py` holds all kiosk decisions as pure functions: slot math, armed windows, the no-show formula, overtime / just-in-time / 30-second grace, cache date-validity, blocked precedence, teacher mode and badges. `agent/agent.py` is the tkinter shell, the network threads and the Windows shims. It has no scheduling logic of its own.
+- `agent/core.py` holds all kiosk decisions as pure functions: slot math, armed windows, the no-show formula, overtime / just-in-time / 30-second grace, cache date-validity, blocked precedence, teacher mode, the ended-tile words, the Start re-fetch check, and badges. `agent/agent.py` is the tkinter shell, the network threads and the Windows shims. It has no scheduling logic of its own.
 - Run the agent on macOS/Linux for development with `cd agent && python3 agent.py`. That defaults to `--windowed` off Windows; Windows-only features (DPI awareness, keep-awake, chimes, multi-monitor blackout) degrade to no-ops. You need a `config.json`, plus a `testWindows` entry to make it arm. You also need a Python build with Tk: the python.org installers have it, Homebrew's `python` needs `brew install python-tk@3.x` for your version.
 - Agent exit codes: `3` = another copy is running (watchdog stops), `4` = teacher quit or config error (watchdog stops), anything else → the watchdog relaunches after 5 s.
+
+---
+
+## 9. Going live with rev 1.12
+
+Rev 1.12 adds the admin page, Lose slots, and names with Used / No-show / Missed on ended slots. Merging to `main` publishes both pages and, at its next launch, updates the kiosk, so it all ships together. Do these in order, outside class time:
+
+1. **Merge** the rev 1.12 branch into `main` on GitHub. The pages update within a minute or two. Until step 2 they keep working exactly as before (the new fields are simply absent); only the admin page needs the new backend.
+2. **Deploy the backend** from an up-to-date `main`:
+
+   ```bash
+   git checkout main && git pull && node backend/deploy.js
+   ```
+
+   (Or paste `backend/Code.gs` and deploy a **New version** by hand, [§2.3](#23-deploy-once), keeping your `SCHOOL_TZ` / `SPA_URL` / `MAIL_NAME` lines.) This version uses two more Google services (the script cache and script properties). They normally need no new approval; if the web app answers with an authorization error, open the Apps Script editor and run any function once.
+3. **Run `setup()` once** (Apps Script editor, or **Timeshare → Run setup()**). It adds the three new column headers and never touches your data.
+4. **Set `adminPasscode`** in the Config tab (row 2, under the new header).
+5. **Open `…/admin.html` on your phone**, sign in with **Remember this device** ticked, and bookmark it ([§4.1](#41-teacher-admin-page)).
+6. **Restart the kiosk** so it pulls the new code: on the laptop, quit the agent from the status window and double-click the shortcut (or just restart the laptop).
+7. **Rehearse** the rev 1.12 items in [§6](#6-dress-rehearsal-before-the-first-class) under a test window, with test students.
+
+One behaviour change to know about: a booking's status now becomes `done` when the student **starts** the session, not when it ends.
+
