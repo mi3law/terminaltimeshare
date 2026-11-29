@@ -1,5 +1,5 @@
 // Offline checks for backend/deploy.js: the settings carried over from the live Code.gs, and the
-// deployment id read from app.js. Nothing here talks to Google.
+// deployment id read from exec-url.js. Nothing here talks to Google.
 // Run:  node backend/test/deploy_test.js
 'use strict';
 const fs = require('fs');
@@ -11,7 +11,9 @@ let pass = 0;
 function check(name, fn) { fn(); pass++; console.log('ok  ' + name); }
 
 const repoCode = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
+const urlJs = fs.readFileSync(path.join(__dirname, '..', '..', 'exec-url.js'), 'utf8');
 const appJs = fs.readFileSync(path.join(__dirname, '..', '..', 'app.js'), 'utf8');
+const pages = ['index.html', 'admin.html'].map((f) => fs.readFileSync(path.join(__dirname, '..', '..', f), 'utf8'));
 
 const sample = [
   "var SCHOOL_TZ = 'Asia/Riyadh';",
@@ -69,7 +71,14 @@ check('deployment id comes from EXEC_URL; the README placeholder is refused', ()
   assert.strictEqual(deploymentId("const EXEC_URL = 'https://script.google.com/macros/s/AKfy_abc-123/exec';"), 'AKfy_abc-123');
   assert.throws(() => deploymentId("'https://script.google.com/macros/s/PASTE-YOUR-DEPLOYMENT-ID/exec'"), /EXEC_URL/);
   assert.throws(() => deploymentId('no url here'), /EXEC_URL/);
-  assert.match(deploymentId(appJs), /^[A-Za-z0-9_-]{20,}$/);
+  assert.match(deploymentId(urlJs), /^[A-Za-z0-9_-]{20,}$/);
+});
+
+check('EXEC_URL lives only in exec-url.js, and both pages load it before their own script', () => {
+  assert.ok(!/script\.google\.com/.test(appJs), 'app.js no longer carries the URL');
+  assert.match(pages[0], /<script src="exec-url\.js"><\/script>\s*<script src="app\.js"><\/script>/);
+  assert.match(pages[1], /<script src="exec-url\.js"><\/script>\s*<script src="admin\.js"><\/script>/);
+  assert.ok(!/admin\.html/.test(pages[0]), 'the booking page does not link to the admin page');
 });
 
 console.log(`\n${pass} deploy checks passed`);

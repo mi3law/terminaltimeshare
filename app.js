@@ -1,10 +1,5 @@
-// =============================================================================
-// TEACHER: paste your Apps Script web-app /exec URL here (public by design).
-// =============================================================================
-const EXEC_URL = 'https://script.google.com/macros/s/AKfycbwjj68ByES0iy59qaxwh-GTqXo7o81yb68pMDfzBw-Vk1hERK09KU_h6jyLRiYodYNR/exec';
-// =============================================================================
-
 // AI Terminal Booking — vanilla SPA. Contract: SPEC.md §4 (and §5 for the API).
+// EXEC_URL (the backend's /exec URL) comes from exec-url.js, loaded before this file.
 'use strict';
 
 const POLL_MS = 60000;
@@ -210,7 +205,7 @@ function slotCell(date, blk, slot, now, myName) {
 
 function renderStamp() {
   const u = $('updated');
-  if (!configured()) { u.textContent = 'Not set up yet: EXEC_URL in app.js is still the placeholder.'; u.className = 'updated stale'; return; }
+  if (!configured()) { u.textContent = 'Not set up yet: EXEC_URL in exec-url.js is still the placeholder.'; u.className = 'updated stale'; return; }
   if (!lastGoodAt) { u.textContent = lastError ? 'Could not load the schedule — retrying…' : 'Loading…'; u.className = lastError ? 'updated stale' : 'updated'; return; }
   const t = lastGoodAt.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
   u.textContent = lastError ? `Last updated ${t} — can't reach the server, retrying` : `Last updated ${t}`;
