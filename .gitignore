@@ -5,6 +5,7 @@ agent/session.json
 agent/outbox.json
 agent/*.tmp
 agent/agent.log*
+agent/update.log
 
 # Python / OS noise
 __pycache__/

@@ -277,7 +277,8 @@ Check it on a phone. The grid shows the next 5 school days; book a test slot wit
   - `session.json`: today's session state, so a crash or reboot resumes the session.
   - `outbox.json`: log events not yet delivered.
   - `agent.log`: errors and events. Look here first if anything is odd.
-- **Updating:** run `git pull` in `C:\kiosk`, then quit the agent from the status window and start it again. `config.json` is untouched.
+  - `update.log`: what the last automatic `git pull` said.
+- **Updating is automatic.** Every time the watchdog starts the agent (at login, or after a crash), it first runs `git pull` in `C:\kiosk`, so the kiosk runs whatever is on GitHub's `main` branch. Merge a change on GitHub and the kiosk picks it up the next time the laptop starts. To pick it up now, quit the agent from the status window and double-click the shortcut. If the pull fails (no network, or someone edited files in `C:\kiosk` by hand), the kiosk runs the code it already has; `update.log` says why. `config.json` is untouched. Because anything merged to `main` goes live, test changes on a branch first.
 
 **First run inside an armed window with no cache yet:** the kiosk shows OPEN + OFFLINE, walk-ups only, until the first successful poll. That is expected.
 
