@@ -10,6 +10,8 @@
  *        classCode checked only when Config.requireClassCode is ticked — schedule's classCodeRequired)
  *   POST {action:"cancel", token, confirm:false|true}   (confirm:false = preview only)
  *   POST {action:"events", agentKey, events:[...]}       (kiosk agent only)
+ *   POST {action:"adminLogin", passcode, remember}       (teacher admin page, SPEC §13.1)
+ *   POST {action:"admin", op, token, ...}                (teacher admin page, SPEC §13.8)
  * POST bodies are sent as text/plain JSON (no CORS preflight). Every response is JSON.
  */
 
@@ -49,11 +51,14 @@ var LOCK_WAIT_MS = 10000;
 
 var TABS = {
   Roster:   ['rosterId', 'fullName', 'displayName', 'email', 'class', 'active'],
-  Bookings: ['id', 'date', 'class', 'slot', 'rosterId', 'displayName', 'status', 'cancelToken', 'createdAt'],
+  Bookings: ['id', 'date', 'class', 'slot', 'rosterId', 'displayName', 'status', 'cancelToken', 'createdAt',
+             'movedFrom'],
   Blocked:  ['date', 'class', 'slot', 'reason'],
-  Log:      ['eventId', 'timestamp', 'event', 'rosterId', 'date', 'class', 'slot', 'minutes'],
-  Config:   ['classCode', 'agentKey', 'requireClassCode', 'blockAName', 'blockBName']
+  Log:      ['eventId', 'timestamp', 'event', 'rosterId', 'date', 'class', 'slot', 'minutes', 'detail'],
+  Config:   ['classCode', 'agentKey', 'requireClassCode', 'blockAName', 'blockBName', 'adminPasscode']
 };
+// Rev 1.12 appended movedFrom, detail and adminPasscode at the right. A Sheet where setup() hasn't
+// been re-run just has no header there: the cells read as blank and everything still works.
 /** 1-based column of the date column in each tab that has one (formatted Plain text). */
 var DATE_COL = { Bookings: 2, Blocked: 1, Log: 5 };
 
@@ -90,6 +95,8 @@ function doPost(e) {
       case 'book':   return json_(handleBook_(ss, body));
       case 'cancel': return json_(handleCancel_(ss, body));
       case 'events': return json_(handleEvents_(ss, body));
+      case 'adminLogin': return json_(handleAdminLogin_(ss, body));
+      case 'admin':  return json_(handleAdmin_(ss, body));
       default:       return json_({ ok: false, error: 'bad_request', message: 'unknown action' });
     }
   } catch (err) {
@@ -125,16 +132,21 @@ function withLock_(fn) {
 
 /** Sends queued emails (after the lock is released). Returns true if all sent. */
 function sendMails_(mails) {
-  var allOk = true;
+  return mailFailures_(mails) === 0;
+}
+
+/** Sends queued emails (after the lock is released). Returns how many failed to send. */
+function mailFailures_(mails) {
+  var failed = 0;
   (mails || []).forEach(function (m) {
     try {
       MailApp.sendEmail({ to: m.to, subject: m.subject, body: m.body, name: MAIL_NAME });
     } catch (mailErr) {
-      allOk = false;
+      failed++;
       console.error('MailApp failed for ' + m.to + ': ' + mailErr);
     }
   });
-  return allOk;
+  return failed;
 }
 
 // ============================================================================
@@ -344,7 +356,8 @@ function loadBookings_(ss) {
       displayName: str_(r[c.indexOf('displayName')]),
       status: str_(r[c.indexOf('status')]).toLowerCase(),
       cancelToken: str_(r[c.indexOf('cancelToken')]),
-      createdAt: r[c.indexOf('createdAt')]
+      createdAt: r[c.indexOf('createdAt')],
+      movedFrom: str_(r[c.indexOf('movedFrom')])       // '' or the original slot 'YYYY-MM-DD|C|n'
     };
     if (!b.id || !b.date || BLOCKS.indexOf(b.cls) < 0 || !isSlotOf_(b.cls, b.slot)) return;   // skip, never throw
     out.push(b);
@@ -359,36 +372,74 @@ function occupyingStatus_(status) {
   return STATUS.BOOKED;
 }
 
-/** Blocked tab → matcher. Unrecognized class/slot values widen the block (blocked wins). */
+/** One Blocked row → {date, cls, slot, level: 'day'|'block'|'slot', reason}, or null for a row with
+ *  no valid date. Unrecognized class/slot values widen the block (blocked wins). */
+function blockedRow_(r, tz, cfg) {
+  var date = normDate_(r[0], tz);
+  if (!date) return null;
+  var cls = blockOf_(r[1], cfg);
+  var slotRaw = str_(r[2]);
+  var reason = str_(r[3]);
+  if (!cls) return { date: date, cls: '', slot: null, level: 'day', reason: reason };
+  var slot = slotRaw ? parseSlot_(slotRaw) : null;
+  if (!slot) return { date: date, cls: cls, slot: null, level: 'block', reason: reason };
+  return { date: date, cls: cls, slot: slot, level: 'slot', reason: reason };
+}
+
+/** Blocked tab → matcher. info() names the widest level that blocks a slot, with its reason. */
 function loadBlocked_(ss, cfg) {
   cfg = cfg || loadConfig_(ss);
   var tz = tz_(ss), byDate = {}, byClass = {}, bySlot = {};
   rows_(ss, 'Blocked').forEach(function (r) {
-    var date = normDate_(r[0], tz);
-    if (!date) return;
-    var cls = blockOf_(r[1], cfg);
-    var slotRaw = str_(r[2]);
-    if (!cls) { byDate[date] = true; return; }
-    var slot = slotRaw ? parseSlot_(slotRaw) : null;
-    if (!slot) { byClass[date + '|' + cls] = true; return; }
-    bySlot[date + '|' + cls + '|' + slot] = true;
+    var x = blockedRow_(r, tz, cfg);
+    if (!x) return;
+    var map = x.level === 'day' ? byDate : x.level === 'block' ? byClass : bySlot;
+    var key = x.level === 'day' ? x.date : x.level === 'block' ? x.date + '|' + x.cls : slotKey_(x.date, x.cls, x.slot);
+    if (!map[key]) map[key] = { level: x.level, reason: x.reason };
   });
   return {
     date: function (d) { return !!byDate[d]; },
     cls: function (d, c) { return !!byDate[d] || !!byClass[d + '|' + c]; },
-    slot: function (d, c, s) { return !!byDate[d] || !!byClass[d + '|' + c] || !!bySlot[d + '|' + c + '|' + s]; }
+    slot: function (d, c, s) { return !!byDate[d] || !!byClass[d + '|' + c] || !!bySlot[d + '|' + c + '|' + s]; },
+    /** s omitted → the block; c omitted too → the day. Returns {level, reason} or null. */
+    info: function (d, c, s) {
+      return byDate[d] || (c && byClass[d + '|' + c]) || (c && s && bySlot[d + '|' + c + '|' + s]) || null;
+    }
   };
 }
 
 /** requireClassCode: ticked/TRUE → booking needs the class code; blank/FALSE → it doesn't.
- *  blockAName / blockBName: the class names for the 7:30 and 1:00 blocks (blank = "Block A/B"). */
+ *  blockAName / blockBName: the class names for the 7:30 and 1:00 blocks (blank = "Block A/B").
+ *  adminPasscode: signs in to the admin page (SPEC §13.1); blank = the admin page is off. */
 function loadConfig_(ss) {
   var r = rows_(ss, 'Config')[0] || [];
   return { classCode: str_(r[0]), agentKey: str_(r[1]), requireClassCode: truthy_(r[2]),
-           blockNames: { A: str_(r[3]), B: str_(r[4]) } };
+           blockNames: { A: str_(r[3]), B: str_(r[4]) }, adminPasscode: str_(r[5]) };
 }
 
 function slotKey_(date, cls, slot) { return date + '|' + cls + '|' + slot; }
+
+/** 'YYYY-MM-DD|C|n' (Bookings.movedFrom) → {date, cls, slot}, or null if blank or malformed. */
+function parseSlotKey_(key) {
+  var p = str_(key).split('|');
+  if (p.length !== 3 || !isValidDateStr_(p[0]) || BLOCKS.indexOf(p[1]) < 0) return null;
+  var slot = Number(p[2]);
+  return isSlotOf_(p[1], slot) ? { date: p[0], cls: p[1], slot: slot } : null;
+}
+
+/** {date, cls, slot} → what the pages show: {date, class, slot, start:'HH:mm', code}. Null passes through. */
+function slotRef_(cfg, r) {
+  if (!r) return null;
+  return { date: r.date, 'class': r.cls, slot: r.slot, start: hhmm_(slotStartMin_(r.cls, r.slot)),
+           code: slotCode_(cfg, r.cls, r.slot) };
+}
+
+/** Outcome of an ended slot from its row's status (SPEC §5): done → used, no-show → no-show,
+ *  still booked → missed (nobody started it; not a no-show). */
+function outcome_(status) {
+  var st = occupyingStatus_(status);
+  return st === STATUS.DONE ? 'used' : st === STATUS.NO_SHOW ? 'no-show' : 'missed';
+}
 
 /** Map slotKey → occupying booking (prefers a 'booked' row if several non-cancelled rows exist). */
 function occupancy_(bookings) {
@@ -425,13 +476,18 @@ function buildSchedule_(ss) {
           var startMin = slotStartMin_(cls, i);
           var slot = { i: i, start: hhmm_(startMin), code: slotCode_(cfg, cls, i) };
           if (blocked.slot(date, cls, i)) {
-            slot.status = 'blocked';                       // blocked wins (SPEC §6)
-          } else if (hasEnded_(date, startMin + SLOT_MINUTES, np)) {
-            slot.status = 'past';                          // privacy: no name, no outcome
+            slot.status = 'blocked';                       // blocked wins (SPEC §6): no name
           } else {
             var b = occ[slotKey_(date, cls, i)];
-            slot.status = b ? occupyingStatus_(b.status) : 'open';
-            if (b) slot.displayName = b.displayName;
+            if (hasEnded_(date, startMin + SLOT_MINUTES, np)) {
+              slot.status = 'past';                        // rev 1.12: who it was and what happened
+              if (b) { slot.displayName = b.displayName; slot.outcome = outcome_(b.status); }
+            } else {
+              slot.status = b ? occupyingStatus_(b.status) : 'open';
+              if (b) slot.displayName = b.displayName;
+            }
+            var mf = b && slotRef_(cfg, parseSlotKey_(b.movedFrom));
+            if (mf) slot.movedFrom = { date: mf.date, start: mf.start, code: mf.code };
           }
           slots.push(slot);
         }
@@ -497,7 +553,7 @@ function handleBook_(ss, body) {
     var id = 'b-' + Utilities.getUuid().slice(0, 8);
     var token = Utilities.getUuid();
     appendRows_(sheet_(ss, 'Bookings'),
-      [[id, date, cls, slot, rosterId, student.displayName, STATUS.BOOKED, token, new Date()]],
+      [[id, date, cls, slot, rosterId, student.displayName, STATUS.BOOKED, token, new Date(), '']],
       DATE_COL.Bookings);
 
     if (student.email) mail = bookingEmail_(student, date, cls, slot, token, blockLabels_(cfg)[cls]);
@@ -670,8 +726,11 @@ function handleEvents_(ss, body) {
         if (b) {
           var sameStudent = !rosterId || rosterId === b.rosterId;
           if (!rosterId) rosterId = b.rosterId;
-          var target = ev.type === 'session_end' ? STATUS.DONE : ev.type === 'no_show' ? STATUS.NO_SHOW : null;
-          // A walk-up's session_end (different rosterId) never marks someone else's booking done.
+          // Done when the session STARTS (rev 1.12), so a student in overtime never reads Missed.
+          // session_end still sets it in case the row is somehow still booked.
+          var target = ev.type === 'no_show' ? STATUS.NO_SHOW : STATUS.DONE;
+          // A walk-up's session_end, or a no_show carrying another student's rosterId (the slot's
+          // holder changed after a teacher's move), never rewrites someone else's booking.
           if (target && sameStudent && occupyingStatus_(b.status) === STATUS.BOOKED) {
             if (setStatusById_(ss, b.id, target)) b.status = target;
           }
@@ -679,7 +738,7 @@ function handleEvents_(ss, body) {
       }
       var ts = new Date(ev.ts);
       newRows.push([id, isNaN(ts.getTime()) ? new Date() : ts, ev.type, rosterId,
-                    ev.date || '', ev['class'] || '', slot, ev.minutes == null ? '' : ev.minutes]);
+                    ev.date || '', ev['class'] || '', slot, ev.minutes == null ? '' : ev.minutes, '']);
       seen[id] = true;
       acked.push(id);
     });
@@ -699,6 +758,596 @@ function resolveBooking_(bookings, date, cls, slot) {
     if (!hit || (st === STATUS.BOOKED && occupyingStatus_(hit.status) !== STATUS.BOOKED)) hit = b;
   });
   return hit;
+}
+
+// ============================================================================
+// Teacher admin page — sign-in (SPEC §13.1)
+// ============================================================================
+
+var ADMIN_MAX_TRIES = 5;                                // the 5th wrong try locks sign-in …
+var ADMIN_LOCK_SEC = 10 * 60;                           // … for 10 minutes (and tries are counted over 10)
+var ADMIN_REMEMBER_SEC = 30 * 24 * 3600;                // token lifetime with "Remember this device"
+var ADMIN_SESSION_SEC = 12 * 3600;                      // … and without
+var ADMIN_BACK_DAYS = 5;                                // school days before today shown on the admin page
+var LOST_REASON = 'Class time';
+
+/** The random server-side half of the token key. Created on first sign-in; never leaves the server. */
+function adminSecret_(create) {
+  var props = PropertiesService.getScriptProperties();
+  var s = props.getProperty('ADMIN_SECRET');
+  if (!s && create) {
+    s = Utilities.getUuid() + Utilities.getUuid();
+    props.setProperty('ADMIN_SECRET', s);
+  }
+  return s || '';
+}
+
+/** base64url HMAC-SHA256 of the expiry, keyed with the secret and the passcode: changing the
+ *  passcode in the Sheet invalidates every token at once, with nothing stored per token. */
+function adminSig_(expSec, passcode, secret) {
+  var bytes = Utilities.computeHmacSha256Signature(String(expSec), secret + '|' + passcode);
+  return Utilities.base64EncodeWebSafe(bytes).replace(/=+$/, '');
+}
+
+function adminTokenOk_(token, cfg) {
+  var m = str_(token).match(/^(\d{1,12})\.([A-Za-z0-9_-]{20,100})$/);
+  if (!m || Number(m[1]) * 1000 <= new Date().getTime()) return false;
+  var secret = adminSecret_(false);
+  if (!secret) return false;
+  var want = adminSig_(m[1], cfg.adminPasscode, secret);
+  if (want.length !== m[2].length) return false;
+  var diff = 0;
+  for (var i = 0; i < want.length; i++) diff |= want.charCodeAt(i) ^ m[2].charCodeAt(i);
+  return diff === 0;
+}
+
+function handleAdminLogin_(ss, body) {
+  var typed = str_(body.passcode);
+  return withLock_(function () {                        // under the lock so parallel guesses can't dodge the count
+    var cfg = loadConfig_(ss);
+    if (!cfg.adminPasscode) return { ok: false, error: 'admin_off' };
+    var cache = CacheService.getScriptCache();
+    var nowMs = new Date().getTime();
+    var until = Number(cache.get('adminLockUntil')) || 0;
+    if (until > nowMs) {                                // locked: even the right passcode is refused
+      return { ok: false, error: 'locked', retryAfterSec: Math.ceil((until - nowMs) / 1000) };
+    }
+    if (!typed || typed !== cfg.adminPasscode) {
+      var fails = null;
+      try { fails = JSON.parse(cache.get('adminFails') || 'null'); } catch (e) { fails = null; }
+      if (!fails || !(nowMs - fails.first < ADMIN_LOCK_SEC * 1000)) fails = { n: 0, first: nowMs };
+      fails.n++;
+      if (fails.n >= ADMIN_MAX_TRIES) {
+        cache.put('adminLockUntil', String(nowMs + ADMIN_LOCK_SEC * 1000), ADMIN_LOCK_SEC);
+        cache.remove('adminFails');
+        return { ok: false, error: 'locked', retryAfterSec: ADMIN_LOCK_SEC };
+      }
+      cache.put('adminFails', JSON.stringify(fails), ADMIN_LOCK_SEC);
+      return { ok: false, error: 'wrong_passcode', triesLeft: ADMIN_MAX_TRIES - fails.n };
+    }
+    cache.remove('adminFails');
+    var exp = Math.floor(nowMs / 1000) + (body.remember === true ? ADMIN_REMEMBER_SEC : ADMIN_SESSION_SEC);
+    return { ok: true, token: exp + '.' + adminSig_(exp, cfg.adminPasscode, adminSecret_(true)), expires: exp };
+  });
+}
+
+// ============================================================================
+// Teacher admin page — ops (SPEC §13.8). Every write runs inside the script lock, re-locates
+// rows by id at write time, and sends its emails after the lock is released.
+// ============================================================================
+
+function handleAdmin_(ss, body) {
+  var cfg = loadConfig_(ss);
+  if (!cfg.adminPasscode) return { ok: false, error: 'admin_off' };
+  if (!adminTokenOk_(body.token, cfg)) return { ok: false, error: 'auth' };
+  switch (body.op) {
+    case 'view':        return adminView_(adminCtx_(ss));
+    case 'losePreview': return adminLose_(ss, body, false);
+    case 'loseApply':   return adminLose_(ss, body, true);
+    case 'move':        return adminMove_(ss, body);
+    case 'makeup':      return adminMakeup_(ss, body);
+    case 'cancel':      return adminCancel_(ss, body);
+    case 'forgive':     return adminForgive_(ss, body);
+    case 'block':       return adminBlock_(ss, body);
+    case 'unblock':     return adminUnblock_(ss, body);
+    default:            return { ok: false, error: 'bad_request', message: 'unknown op' };
+  }
+}
+
+/** Everything an admin op reads, loaded in one go (inside the lock for writes). */
+function adminCtx_(ss) {
+  var tz = tz_(ss), cfg = loadConfig_(ss), roster = {};
+  loadRoster_(ss, cfg).forEach(function (s) { roster[s.rosterId] = s; });
+  return { ss: ss, np: nowParts_(tz), cfg: cfg, labels: blockLabels_(cfg), roster: roster,
+           bookings: loadBookings_(ss), blocked: loadBlocked_(ss, cfg) };
+}
+
+/** The dates the admin page shows: the previous 5 school days, then the booking window. */
+function adminDates_(today) {
+  var back = [];
+  for (var i = 1; back.length < ADMIN_BACK_DAYS && i < 21; i++) {
+    var d = addDays_(today, -i);
+    if (SCHOOL_DAYS.indexOf(weekday_(d)) >= 0) back.unshift(d);
+  }
+  return back.concat(windowDates_(today));
+}
+
+/** A request's {date, class, slot} → {date, cls, slot}, or null if it isn't a real slot. */
+function parseRef_(o) {
+  if (!o || typeof o !== 'object') return null;
+  var date = str_(o.date), cls = str_(o['class']).toUpperCase(), slot = Number(o.slot);
+  if (!isValidDateStr_(date) || BLOCKS.indexOf(cls) < 0 || !isSlotOf_(cls, slot)) return null;
+  return { date: date, cls: cls, slot: slot };
+}
+
+function refKey_(r) { return slotKey_(r.date, r.cls, r.slot); }
+
+function findById_(bookings, id) {
+  var hit = null;
+  bookings.forEach(function (b) { if (b.id === id) hit = b; });
+  return hit;
+}
+
+/** Non-cancelled rows in a slot, other than the ones whose ids are in `skip`. */
+function rowsAt_(bookings, r, skip) {
+  return bookings.filter(function (b) {
+    return b.date === r.date && b.cls === r.cls && b.slot === r.slot && occupyingStatus_(b.status) &&
+      (skip || []).indexOf(b.id) < 0;
+  });
+}
+
+/** True if the student has a non-cancelled booking on `date` in any block (rows in `skip` aside). */
+function hasBookingOn_(bookings, rosterId, date, skip) {
+  return bookings.some(function (b) {
+    return b.date === date && b.rosterId === rosterId && occupyingStatus_(b.status) && (skip || []).indexOf(b.id) < 0;
+  });
+}
+
+/** A student may sit in their own class's block, or Lunch. A row whose student has left the Roster
+ *  keeps to the block it is already in. */
+function blockAllowed_(c, b, cls) {
+  if (OPEN_BLOCKS.indexOf(cls) >= 0) return true;
+  var s = c.roster[b.rosterId];
+  return s ? s.cls === cls : b.cls === cls;
+}
+
+/** Writes cells of one Bookings row, found BY ID at write time (call inside the lock).
+ *  fields is keyed by column header. Returns false if the id is gone. */
+function writeBooking_(ss, id, fields) {
+  var sh = sheet_(ss, 'Bookings');
+  var last = sh.getLastRow();
+  if (last < 2) return false;
+  var ids = sh.getRange(2, 1, last - 1, 1).getValues();
+  for (var i = 0; i < ids.length; i++) {
+    if (str_(ids[i][0]) !== id) continue;
+    Object.keys(fields).forEach(function (name) {
+      var cell = sh.getRange(i + 2, TABS.Bookings.indexOf(name) + 1);
+      if (name === 'date' || name === 'movedFrom') cell.setNumberFormat('@');   // Plain text, never a Date
+      cell.setValue(fields[name]);
+    });
+    return true;
+  }
+  return false;
+}
+
+/** Appends teacher-action rows to the Log; each entry is {event, rosterId?, ref?, detail}. */
+function adminLog_(ss, entries) {
+  var now = new Date();
+  appendRows_(sheet_(ss, 'Log'), entries.map(function (e) {
+    var r = e.ref || {};
+    return ['t-' + Utilities.getUuid(), now, e.event, e.rosterId || '', r.date || '', r.cls || '', r.slot || '',
+            '', e.detail || ''];
+  }), DATE_COL.Log);
+}
+
+/** Moves booking b to slot `to` in place — same row, id and cancel token (SPEC §13.3 step 8).
+ *  movedFrom keeps the ORIGINAL slot: set on the first move, cleared if a move returns it there.
+ *  Queues the Log row and the student's email. */
+function applyMove_(c, b, to, why, mailReason, logs, mails) {
+  var from = { date: b.date, cls: b.cls, slot: b.slot };
+  var origin = b.movedFrom || refKey_(from);
+  writeBooking_(c.ss, b.id, { date: to.date, 'class': to.cls, slot: to.slot, status: STATUS.BOOKED,
+                              movedFrom: origin === refKey_(to) ? '' : origin });
+  logs.push({ event: 'moved', rosterId: b.rosterId, ref: to,
+              detail: 'from ' + from.date + ' ' + from.cls + from.slot + ' · ' + why });
+  var student = c.roster[b.rosterId];
+  if (student && student.email) mails.push(movedEmail_(c, student.email, b, from, to, mailReason));
+}
+
+function whenLine_(c, r) {
+  var start = slotStartMin_(r.cls, r.slot);
+  return prettyDate_(r.date) + ', ' + prettyTime_(start) + '–' + prettyTime_(start + SLOT_MINUTES) +
+    ' (' + c.labels[r.cls] + ', slot ' + r.slot + ')';
+}
+
+function movedEmail_(c, email, b, from, to, reason) {
+  return {
+    to: email,
+    subject: MAIL_NAME + ' slot moved: ' + prettyDate_(to.date) + ', ' + prettyTime_(slotStartMin_(to.cls, to.slot)),
+    body: 'Hi ' + b.displayName + ',\n\n' +
+      'Your teacher moved your ' + MAIL_NAME + ' booking' + (reason ? ' (' + reason + ')' : '') + '.\n\n' +
+      '  Was: ' + whenLine_(c, from) + '\n' +
+      '  Now: ' + whenLine_(c, to) + '\n\n' +
+      'Arrive within 5 minutes or your slot releases (and still counts as your booking for the day).\n\n' +
+      'Can\'t make the new time? Cancel with this link before the slot starts:\n' + cancelLink_(b.cancelToken) + '\n\n' +
+      '— ' + MAIL_NAME
+  };
+}
+
+// ---------------------------------------------------------------- view ------
+
+function adminView_(c) {
+  var cfg = c.cfg, np = c.np, bySlot = {};
+  c.bookings.forEach(function (b) {
+    if (!occupyingStatus_(b.status)) return;                       // cancelled rows aren't shown
+    var k = refKey_(b);
+    (bySlot[k] = bySlot[k] || []).push(b);
+  });
+  var occ = occupancy_(c.bookings);
+  var days = adminDates_(np.date).map(function (date) {
+    return {
+      date: date,
+      blocked: c.blocked.date(date),
+      blockedInfo: c.blocked.info(date),
+      classes: BLOCKS.map(function (cls) {
+        var slots = [];
+        for (var i = 1; i <= slotsIn_(cls); i++) {
+          var startMin = slotStartMin_(cls, i), k = slotKey_(date, cls, i), b = occ[k];
+          var slot = { i: i, start: hhmm_(startMin), code: slotCode_(cfg, cls, i),
+                       status: b ? occupyingStatus_(b.status) : 'open',
+                       started: !startsInFuture_(date, startMin, np),
+                       ended: hasEnded_(date, startMin + SLOT_MINUTES, np) };
+          if (b) {
+            slot.bookingId = b.id;
+            slot.rosterId = b.rosterId;
+            slot.displayName = b.displayName;
+            if (slot.ended) slot.outcome = outcome_(b.status);
+            var mf = slotRef_(cfg, parseSlotKey_(b.movedFrom));
+            if (mf) slot.movedFrom = mf;
+            var others = bySlot[k].filter(function (x) { return x.id !== b.id; });
+            if (others.length) {
+              slot.conflict = others.map(function (x) {
+                return { bookingId: x.id, rosterId: x.rosterId, displayName: x.displayName,
+                         status: occupyingStatus_(x.status) };
+              });
+            }
+          }
+          var info = c.blocked.info(date, cls, i);
+          if (info) slot.blocked = info;
+          slots.push(slot);
+        }
+        return { 'class': cls, label: c.labels[cls], open: OPEN_BLOCKS.indexOf(cls) >= 0,
+                 blocked: c.blocked.cls(date, cls), blockedInfo: c.blocked.info(date, cls), slots: slots };
+      })
+    };
+  });
+  var roster = Object.keys(c.roster).map(function (id) { return c.roster[id]; })
+    .filter(function (s) { return s.active; })
+    .map(function (s) { return { rosterId: s.rosterId, displayName: s.displayName, 'class': s.cls }; });
+  return { ok: true, serverTime: np.iso, serverEpochMs: np.epochMs, today: np.date,
+           window: windowDates_(np.date), roster: roster, days: days };
+}
+
+// ---------------------------------------------------------- lose slots ------
+
+/** The Lose slots plan (SPEC §13.3 steps 1–7), computed from the Sheet as it is now. Pure: writes nothing. */
+function losePlan_(c, date, cls, from, to) {
+  var np = c.np, i;
+  // 1. The lost slots; the ones not blocked at any level yet get a Blocked row.
+  var lost = [], toBlock = [];
+  for (i = from; i <= to; i++) {
+    lost.push(i);
+    if (!c.blocked.slot(date, cls, i)) toBlock.push(i);
+  }
+  var here = c.bookings.filter(function (b) { return b.date === date && b.cls === cls && occupyingStatus_(b.status); })
+    .sort(function (a, b) { return a.slot - b.slot || a.row - b.row; });
+  // 2. Displaced: booked or no-show rows in the lost slots. done (the session started) stays put.
+  var displaced = here.filter(function (b) {
+    return b.slot >= from && b.slot <= to && occupyingStatus_(b.status) !== STATUS.DONE;
+  });
+  // 3. Landing slots: later slots of this block that haven't started and aren't blocked. A slot
+  //    holding a done/no-show row is never a landing spot either (two rows would share it).
+  var landing = [];
+  for (i = to + 1; i <= slotsIn_(cls); i++) {
+    if (c.blocked.slot(date, cls, i) || !startsInFuture_(date, slotStartMin_(cls, i), np)) continue;
+    if (here.some(function (b) { return b.slot === i && occupyingStatus_(b.status) !== STATUS.BOOKED; })) continue;
+    landing.push(i);
+  }
+  // 4. Queue: the displaced, then the bookings already in landing slots, in slot order.
+  var queue = displaced.map(function (b) { return { b: b, displaced: true }; }).concat(
+    here.filter(function (b) { return landing.indexOf(b.slot) >= 0; }).map(function (b) { return { b: b, displaced: false }; }));
+  // 5. Ripple: each takes the first landing slot at or after the cursor; nobody moves earlier.
+  var cursor = 0, moves = [], overflow = [];
+  queue.forEach(function (q) {
+    var k = cursor;
+    if (!q.displaced) while (k < landing.length && landing[k] < q.b.slot) k++;
+    if (k >= landing.length) { overflow.push(q.b); return; }
+    cursor = k + 1;
+    if (landing[k] !== q.b.slot) moves.push({ b: q.b, to: { date: date, cls: cls, slot: landing[k] } });
+  });
+  // 6. Overflow: the first open slot of this block on the next school day (after D, not before
+  //    today, in the window, not blocked) on which the student has nothing booked.
+  var taken = {}, planDay = {}, unplaced = [];
+  var later = windowDates_(np.date).filter(function (d) { return d > date; });
+  overflow.forEach(function (b) {
+    var spot = null;
+    later.forEach(function (day) {
+      if (spot || c.blocked.cls(day, cls) || planDay[b.rosterId + '|' + day]) return;
+      if (hasBookingOn_(c.bookings, b.rosterId, day, [b.id])) return;
+      for (var s = 1; s <= slotsIn_(cls) && !spot; s++) {
+        var r = { date: day, cls: cls, slot: s };
+        if (taken[refKey_(r)] || c.blocked.slot(day, cls, s)) continue;
+        if (!startsInFuture_(day, slotStartMin_(cls, s), np) || rowsAt_(c.bookings, r).length) continue;
+        spot = r;
+      }
+    });
+    if (!spot) { unplaced.push(b); return; }             // 7. left exactly as it is, for the teacher
+    taken[refKey_(spot)] = true;
+    planDay[b.rosterId + '|' + spot.date] = true;
+    moves.push({ b: b, to: spot });
+  });
+
+  var fingerprint = JSON.stringify([date, cls, from, to, toBlock,
+    moves.map(function (m) { return [m.b.id, refKey_(m.b), refKey_(m.to)]; }),
+    unplaced.map(function (b) { return [b.id, refKey_(b)]; })]);
+  return {
+    date: date, 'class': cls, from: from, to: to, lost: lost, toBlock: toBlock,
+    moves: moves.map(function (m) {
+      return { bookingId: m.b.id, displayName: m.b.displayName, excused: occupyingStatus_(m.b.status) === STATUS.NO_SHOW,
+               from: slotRef_(c.cfg, m.b), to: slotRef_(c.cfg, m.to) };
+    }),
+    unplaced: unplaced.map(function (b) {
+      return { bookingId: b.id, displayName: b.displayName, status: occupyingStatus_(b.status), from: slotRef_(c.cfg, b) };
+    }),
+    planId: sha256Hex_(fingerprint),
+    _moves: moves
+  };
+}
+
+function sha256Hex_(text) {
+  var bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, text, Utilities.Charset.UTF_8);
+  return bytes.map(function (b) { var h = ((b + 256) % 256).toString(16); return h.length < 2 ? '0' + h : h; }).join('');
+}
+
+function publicPlan_(plan) {
+  var out = {};
+  Object.keys(plan).forEach(function (k) { if (k.charAt(0) !== '_') out[k] = plan[k]; });
+  return out;
+}
+
+function adminLose_(ss, body, apply) {
+  var date = str_(body.date), cls = str_(body['class']).toUpperCase();
+  var from = Number(body.from), to = Number(body.to);
+  if (!isValidDateStr_(date) || BLOCKS.indexOf(cls) < 0 || !isSlotOf_(cls, from) || !isSlotOf_(cls, to) || from > to) {
+    return { ok: false, error: 'bad_request', message: 'need date, class, and slots from <= to' };
+  }
+  if (!apply) {
+    var c0 = adminCtx_(ss);
+    if (adminDates_(c0.np.date).indexOf(date) < 0) return { ok: false, error: 'not_in_window' };
+    var preview = publicPlan_(losePlan_(c0, date, cls, from, to));
+    preview.ok = true;
+    return preview;
+  }
+
+  var reason = str_(body.reason) || LOST_REASON;
+  var mails = [];
+  var res = withLock_(function () {
+    var c = adminCtx_(ss);
+    if (adminDates_(c.np.date).indexOf(date) < 0) return { ok: false, error: 'not_in_window' };
+    var plan = losePlan_(c, date, cls, from, to);                 // recomputed inside the lock
+    if (plan.planId !== str_(body.planId)) return { ok: false, error: 'plan_changed', plan: publicPlan_(plan) };
+    var out = publicPlan_(plan);
+    out.ok = true;
+    out.applied = true;
+    if (!plan.toBlock.length && !plan._moves.length) return out;  // nothing to do (e.g. applied twice)
+
+    appendRows_(sheet_(ss, 'Blocked'), plan.toBlock.map(function (s) { return [date, cls, s, reason]; }), DATE_COL.Blocked);
+    var logs = [{ event: 'lost_slots', ref: { date: date, cls: cls },
+                  detail: (from === to ? 'slot ' + from : 'slots ' + from + '–' + to) + ' · ' + reason }];
+    plan._moves.forEach(function (m) { applyMove_(c, m.b, m.to, 'lost slots: ' + reason, reason, logs, mails); });
+    adminLog_(ss, logs);
+    return out;
+  });
+  if (res.ok) res.emailsFailed = mailFailures_(mails);            // after the lock is released
+  return res;
+}
+
+// ---------------------------------------------------------------- move ------
+
+/** Error code if booking b can't be put in slot `to`, else null (SPEC §13.4). */
+function moveBlocker_(c, b, to, skip) {
+  if (windowDates_(c.np.date).indexOf(to.date) < 0) return 'not_in_window';
+  if (!startsInFuture_(to.date, slotStartMin_(to.cls, to.slot), c.np)) return 'past';
+  if (c.blocked.slot(to.date, to.cls, to.slot)) return 'blocked';
+  if (!blockAllowed_(c, b, to.cls)) return 'wrong_block';
+  if (to.date !== b.date && hasBookingOn_(c.bookings, b.rosterId, to.date, skip)) return 'already_booked_that_day';
+  return null;
+}
+
+function adminMove_(ss, body) {
+  var id = str_(body.bookingId), from = parseRef_(body.from), to = parseRef_(body.to);
+  if (!id || !from || !to || refKey_(from) === refKey_(to)) return { ok: false, error: 'bad_request' };
+  var mails = [];
+  var res = withLock_(function () {
+    var c = adminCtx_(ss);
+    var b = findById_(c.bookings, id);
+    if (!b) return { ok: false, error: 'changed' };
+    var st = occupyingStatus_(b.status);
+    if (!st || st === STATUS.DONE) return { ok: false, error: 'not_movable' };
+    if (refKey_(b) !== refKey_(from)) return { ok: false, error: 'changed' };
+
+    var holders = rowsAt_(c.bookings, to, [b.id]);
+    var other = null;
+    var skip = [b.id];
+    if (holders.length) {
+      // Only a single plain booked row can swap; anything else has to be sorted out first.
+      var swappable = holders.length === 1 && occupyingStatus_(holders[0].status) === STATUS.BOOKED;
+      var targetWhy = moveBlocker_(c, b, to, skip.concat(holders.map(function (h) { return h.id; })));
+      if (targetWhy && targetWhy !== 'already_booked_that_day') return { ok: false, error: targetWhy };
+      if (body.swap !== true || !swappable) {
+        return { ok: false, error: 'taken', swappable: swappable,
+                 displayName: holders.map(function (h) { return h.displayName; }).join(' + ') };
+      }
+      other = holders[0];
+      skip.push(other.id);
+    }
+    var why = moveBlocker_(c, b, to, skip);
+    if (why) return { ok: false, error: why };
+    if (other) {
+      // The other student takes the source slot: it must not have started, and the same rules apply.
+      var back = moveBlocker_(c, other, from, skip);
+      if (back) return { ok: false, error: back, swap: true, displayName: other.displayName };
+    }
+
+    var logs = [];
+    applyMove_(c, b, to, other ? 'swapped with ' + other.displayName : 'moved by teacher',
+               other ? 'swapped with ' + other.displayName : '', logs, mails);
+    if (other) applyMove_(c, other, from, 'swapped with ' + b.displayName, 'swapped with ' + b.displayName, logs, mails);
+    adminLog_(ss, logs);
+    var out = { ok: true, moved: true, bookingId: b.id, displayName: b.displayName,
+                from: slotRef_(c.cfg, from), to: slotRef_(c.cfg, to) };
+    if (other) out.swappedWith = { bookingId: other.id, displayName: other.displayName };
+    return out;
+  });
+  if (res.ok) res.emailsFailed = mailFailures_(mails);
+  return res;
+}
+
+// ---------------------------------------------- makeup, cancel, forgive -----
+
+function adminMakeup_(ss, body) {
+  var rosterId = str_(body.rosterId), r = parseRef_(body);
+  if (!rosterId || !r) return { ok: false, error: 'bad_request' };
+  var mail = null;
+  var res = withLock_(function () {
+    var c = adminCtx_(ss);
+    var student = c.roster[rosterId];
+    if (!student || !student.active) return { ok: false, error: 'not_on_roster' };
+    if (OPEN_BLOCKS.indexOf(r.cls) < 0 && student.cls !== r.cls) return { ok: false, error: 'wrong_block' };
+    if (windowDates_(c.np.date).indexOf(r.date) < 0) return { ok: false, error: 'not_in_window' };
+    if (c.blocked.slot(r.date, r.cls, r.slot)) return { ok: false, error: 'blocked' };
+    if (!startsInFuture_(r.date, slotStartMin_(r.cls, r.slot), c.np)) return { ok: false, error: 'past' };
+    if (rowsAt_(c.bookings, r).length) return { ok: false, error: 'slot_taken' };
+    // No 1-per-day check: a makeup booking is the one exception (SPEC §13.5).
+    var id = 'b-' + Utilities.getUuid().slice(0, 8);
+    var token = Utilities.getUuid();
+    appendRows_(sheet_(ss, 'Bookings'),
+      [[id, r.date, r.cls, r.slot, rosterId, student.displayName, STATUS.BOOKED, token, new Date(), '']],
+      DATE_COL.Bookings);
+    adminLog_(ss, [{ event: 'makeup', rosterId: rosterId, ref: r, detail: 'makeup booking added by teacher' }]);
+    if (student.email) {
+      mail = bookingEmail_(student, r.date, r.cls, r.slot, token, c.labels[r.cls]);
+      mail.body = mail.body.replace('\n\nArrive within', '\n\nYour teacher added this booking.\n\nArrive within');
+    }
+    var ref = slotRef_(c.cfg, r);
+    return { ok: true, bookingId: id, date: r.date, 'class': r.cls, slot: r.slot, start: ref.start, code: ref.code,
+             displayName: student.displayName };
+  });
+  if (res.ok) res.emailSent = mail ? sendMails_([mail]) : false;
+  return res;
+}
+
+/** Cancel + email. One booking ({bookingId}) or several in one confirm ({bookingIds}, after a block).
+ *  booked rows only, any time; the email goes only if the slot hasn't started. */
+function adminCancel_(ss, body) {
+  var many = Array.isArray(body.bookingIds);
+  var ids = (many ? body.bookingIds : [body.bookingId]).map(str_).filter(function (x) { return x; });
+  if (!ids.length || ids.length > 100) return { ok: false, error: 'bad_request' };
+  var mails = [];
+  var res = withLock_(function () {
+    var c = adminCtx_(ss), logs = [], n = 0;
+    ids.forEach(function (id) {
+      var b = findById_(c.bookings, id);
+      if (!b || occupyingStatus_(b.status) !== STATUS.BOOKED) return;
+      if (!setStatusById_(ss, b.id, STATUS.CANCELLED)) return;
+      b.status = STATUS.CANCELLED;
+      n++;
+      logs.push({ event: 'teacher_cancel', rosterId: b.rosterId, ref: b, detail: 'cancelled by teacher' });
+      var s = c.roster[b.rosterId];
+      if (s && s.email && startsInFuture_(b.date, slotStartMin_(b.cls, b.slot), c.np)) {
+        mails.push(cancelEmail_(s.email, b.displayName, b.date, b.cls, b.slot, true, c.labels[b.cls]));
+      }
+    });
+    if (!n && !many) return { ok: false, error: 'not_booked' };
+    if (logs.length) adminLog_(ss, logs);
+    return { ok: true, cancelled: n };
+  });
+  if (res.ok) {
+    res.emailsFailed = mailFailures_(mails);
+    res.emailSent = mails.length > 0 && res.emailsFailed === 0;
+  }
+  return res;
+}
+
+function adminForgive_(ss, body) {
+  var id = str_(body.bookingId), status = str_(body.status).toLowerCase();
+  if (!id || (status !== STATUS.DONE && status !== STATUS.CANCELLED)) return { ok: false, error: 'bad_request' };
+  return withLock_(function () {
+    var c = adminCtx_(ss);
+    var b = findById_(c.bookings, id);
+    if (!b || occupyingStatus_(b.status) !== STATUS.NO_SHOW) return { ok: false, error: 'not_no_show' };
+    writeBooking_(ss, b.id, { status: status });
+    adminLog_(ss, [{ event: 'forgiven', rosterId: b.rosterId, ref: b, detail: 'no-show → ' + status }]);
+    return { ok: true, bookingId: b.id, status: status };
+  });
+}
+
+// ------------------------------------------------------ block, unblock ------
+
+function adminBlock_(ss, body) {
+  var date = str_(body.date), clsRaw = str_(body['class']).toUpperCase(), reason = str_(body.reason);
+  if (!isValidDateStr_(date) || (clsRaw && BLOCKS.indexOf(clsRaw) < 0)) return { ok: false, error: 'bad_request' };
+  return withLock_(function () {
+    var c = adminCtx_(ss);
+    var already = clsRaw ? c.blocked.cls(date, clsRaw) : c.blocked.date(date);
+    if (!already) {
+      appendRows_(sheet_(ss, 'Blocked'), [[date, clsRaw, '', reason]], DATE_COL.Blocked);
+      adminLog_(ss, [{ event: 'blocked', ref: { date: date, cls: clsRaw },
+                       detail: (clsRaw ? 'block' : 'whole day') + (reason ? ' · ' + reason : '') }]);
+    }
+    var affected = c.bookings.filter(function (b) {
+      return b.date === date && (!clsRaw || b.cls === clsRaw) && occupyingStatus_(b.status) === STATUS.BOOKED;
+    }).sort(function (a, b) { return BLOCKS.indexOf(a.cls) - BLOCKS.indexOf(b.cls) || a.slot - b.slot; })
+      .map(function (b) {
+        var ref = slotRef_(c.cfg, b);
+        ref.bookingId = b.id;
+        ref.displayName = b.displayName;
+        ref.started = !startsInFuture_(b.date, slotStartMin_(b.cls, b.slot), c.np);
+        return ref;
+      });
+    return { ok: true, alreadyBlocked: already, affected: affected };
+  });
+}
+
+/** Blanks the cells of every Blocked row at exactly this level; never deletes rows (the tab stays
+ *  append-only for hand edits). A wider row is reported, not touched. Moves nobody back. */
+function adminUnblock_(ss, body) {
+  var date = str_(body.date), cls = str_(body['class']).toUpperCase();
+  var slot = body.slot == null || body.slot === '' ? null : Number(body.slot);
+  if (!isValidDateStr_(date) || (cls && BLOCKS.indexOf(cls) < 0) || (slot !== null && (!cls || !isSlotOf_(cls, slot)))) {
+    return { ok: false, error: 'bad_request' };
+  }
+  var level = slot !== null ? 'slot' : cls ? 'block' : 'day';
+  return withLock_(function () {
+    var cfg = loadConfig_(ss), tz = tz_(ss), sh = sheet_(ss, 'Blocked'), cleared = 0;
+    rows_(ss, 'Blocked').forEach(function (r, i) {
+      var x = blockedRow_(r, tz, cfg);
+      if (!x || x.date !== date || x.level !== level) return;
+      if (level !== 'day' && x.cls !== cls) return;
+      if (level === 'slot' && x.slot !== slot) return;
+      sh.getRange(i + 2, 1, 1, TABS.Blocked.length).setValues([['', '', '', '']]);
+      cleared++;
+    });
+    var still = loadBlocked_(ss, cfg).info(date, cls || null, slot);   // a wider row still blocking it
+    if (!cleared && still) return { ok: false, error: 'wider', level: still.level, reason: still.reason };
+    if (cleared) {
+      adminLog_(ss, [{ event: 'unblocked', ref: { date: date, cls: cls, slot: slot },
+                       detail: level === 'day' ? 'whole day' : level }]);
+    }
+    var out = { ok: true, cleared: cleared };
+    if (still) out.stillBlocked = still.level;
+    return out;
+  });
 }
 
 // ============================================================================
@@ -723,8 +1372,13 @@ function setup() {
   var log = sheet_(ss, 'Log');
   log.getRange(1, TABS.Log.indexOf('timestamp') + 1, log.getMaxRows(), 1).setNumberFormat('yyyy-mm-dd hh:mm:ss');
 
+  // Rev 1.12 columns are Plain text too: a passcode typed as 0123 must stay 0123.
+  bookings.getRange(1, TABS.Bookings.indexOf('movedFrom') + 1, bookings.getMaxRows(), 1).setNumberFormat('@');
+  log.getRange(1, TABS.Log.indexOf('detail') + 1, log.getMaxRows(), 1).setNumberFormat('@');
+
   var cfg = sheet_(ss, 'Config');
   cfg.getRange(2, 1, 1, 2).setNumberFormat('@');
+  cfg.getRange(2, TABS.Config.indexOf('adminPasscode') + 1).setNumberFormat('@');
   if (!str_(cfg.getRange(2, 1).getValue())) cfg.getRange(2, 1).setValue(randomCode_(6));
   if (!str_(cfg.getRange(2, 2).getValue())) cfg.getRange(2, 2).setValue(Utilities.getUuid().replace(/-/g, ''));
   if (!str_(cfg.getRange(2, 3).getValue())) cfg.getRange(2, 3).insertCheckboxes();   // unticked = no code asked
@@ -741,6 +1395,7 @@ function setup() {
     '\n\nConfig has a classCode and agentKey (edit them any time). Tick requireClassCode to make students ' +
     'type the class code when booking (unticked = not asked). Optional: type your class names under ' +
     'blockAName (the 7:30 class) and blockBName (the 1:00 class); the Roster class column can then use them. ' +
+    'To use the teacher admin page, type a passcode (6+ characters) under adminPasscode; blank = admin page off. ' +
     'Next: fill the Roster tab, then run Timeshare → Check roster.';
   console.log(msg);
   try { SpreadsheetApp.getUi().alert(msg); } catch (noUi) { /* run from editor without a Sheet UI */ }
