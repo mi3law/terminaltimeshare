@@ -42,6 +42,11 @@ DORMANT, LOCKED, RESERVED, IN_SESSION, TEACHER = "DORMANT", "LOCKED", "RESERVED"
 # Slot statuses (from the backend schedule) that end a running session at that slot's start.
 ENDS_SESSION = {"booked", "blocked", "done", "no-show"}
 
+# Ended tiles (rev 1.12, §6): the word in the tile's corner, from the schedule's `outcome` — or, for
+# a slot that ended since the last poll, from the status the cache still holds for it.
+OUTCOME_OF_STATUS = {"done": "used", "no-show": "no-show", "booked": "missed"}
+OUTCOME_WORD = {"used": "USED", "no-show": "NO-SHOW", "missed": "MISSED"}
+
 
 # --------------------------------------------------------------------------- blocks and windows
 
@@ -200,7 +205,8 @@ def block_is_blocked(sched: dict, d: str, cls: str) -> bool:
 
 
 def slot_info(sched: Optional[dict], d: str, cls: str, i: int) -> dict:
-    """{'status', 'displayName'?} for a slot; blocked wins at every level. Unknown → open."""
+    """{'status', 'displayName'?, 'outcome'?, 'moved'?} for a slot; blocked wins at every level.
+    Unknown → open. `outcome` and `moved` come from a rev 1.12 backend; an older one sends neither."""
     if sched is None:
         return {"status": "unknown"}
     day = _day(sched, d)
@@ -209,7 +215,8 @@ def slot_info(sched: Optional[dict], d: str, cls: str, i: int) -> dict:
         return {"status": "blocked"}
     for s in (c or {}).get("slots") or []:
         if s.get("i") == i:
-            return {"status": str(s.get("status") or "open"), "displayName": s.get("displayName")}
+            return {"status": str(s.get("status") or "open"), "displayName": s.get("displayName"),
+                    "outcome": s.get("outcome"), "moved": bool(s.get("movedFrom"))}
     return {"status": "open"}
 
 
@@ -401,6 +408,8 @@ class SlotRow:
     start: datetime
     status: str                 # open | booked | blocked | done | no-show | past | released | unknown
     name: Optional[str] = None
+    outcome: Optional[str] = None   # ended slots with a booking: used | no-show | missed (None = no word)
+    moved: bool = False             # a booking a teacher moved here (schedule's movedFrom)
 
 
 @dataclass
@@ -443,12 +452,44 @@ def _rows(block: Block, sched: Optional[dict], st: dict, now: datetime) -> list:
     for i in range(1, block.slots + 1):
         info = slot_info(sched, block.date, block.cls, i)
         status, name = info["status"], info.get("displayName")
+        outcome, moved = None, False
         if status != "blocked" and block.slot_end(i) <= now:
-            status, name = "past", None                 # ended slots show no name on the kiosk either
+            # Ended: the name and what happened (rev 1.12). The backend says so for a slot it has
+            # seen end ("past" + outcome); for one that ended since the last poll, the cached status
+            # does. A slot this kiosk released itself (a session that just finished, a no-show it
+            # just fired) while the cache still says "booked" shows no word until the next poll,
+            # so a student who just finished never flashes MISSED.
+            if status == "past":
+                outcome = info.get("outcome")
+            elif not (status == "booked" and slot_key(block, i) in st["released"]):
+                outcome = OUTCOME_OF_STATUS.get(status)
+            if not name or outcome not in OUTCOME_WORD:
+                outcome = None
+            status = "past"
         elif slot_key(block, i) in st["released"] and status in ("booked", "done", "no-show"):
             status, name = "released", None
-        rows.append(SlotRow(i, block.slot_start(i), status, name))
+        else:
+            moved = status == "booked" and bool(info.get("moved"))
+        rows.append(SlotRow(i, block.slot_start(i), status, name, outcome, moved))
     return rows
+
+
+def row_tag(row: SlotRow, is_now: bool) -> str:
+    """The word in a tile's top-right corner: NOW on the current tile (it wins), USED / NO-SHOW /
+    MISSED on an ended one, MOVED on an upcoming booking a teacher moved; else nothing."""
+    if is_now:
+        return "NOW"
+    if row.status == "past":
+        return OUTCOME_WORD.get(row.outcome or "", "")
+    return "MOVED" if row.moved else ""
+
+
+def start_allowed(view: Optional["View"], key: str, name: Optional[str]) -> bool:
+    """"Start my session" re-fetches the schedule first (rev 1.12). Afterwards the session starts
+    only if the screen is still RESERVED for the same slot and the same student — if a teacher's
+    move changed who holds it, the screen has already re-rendered for the new holder."""
+    return bool(view is not None and view.mode == RESERVED and view.block is not None and view.slot
+                and slot_key(view.block, view.slot) == key and (view.reserved_name or "") == (name or ""))
 
 
 def _next_up(rows: list, after: datetime) -> Optional[SlotRow]:
