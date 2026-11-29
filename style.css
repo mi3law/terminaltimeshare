@@ -78,6 +78,7 @@ main { padding: 0 16px 32px; max-width: 1200px; margin: 0 auto; }
 .slot { min-width: 0; }
 .slot .t { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .slot .s { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slot .s small { display: block; font-size: .78rem; opacity: .8; font-weight: 400; overflow: hidden; text-overflow: ellipsis; }
 .block ol > li { min-width: 0; }
 /* Five narrow day columns: stack time over status so names never spill into the next day. */
 @media (min-width: 900px) {
@@ -89,7 +90,7 @@ main { padding: 0 16px 32px; max-width: 1200px; margin: 0 auto; }
 .slot.open:focus-visible { outline: 3px solid var(--gold); outline-offset: 1px; }
 .slot.mine { background: var(--mine-bg); color: var(--mine); font-weight: 600; }
 .slot.blocked { background: var(--blocked-bg); color: var(--blocked); }
-.slot.past { opacity: .45; }
+.slot.past { opacity: .55; }
 .slot.released, .slot.now { background: var(--warn-bg); color: var(--warn); }
 
 button {
@@ -148,7 +149,6 @@ button.small { min-height: 40px; padding: 0 14px; font-size: .85rem; }
 
 .admin .slot { min-height: 48px; align-items: center; flex-direction: row; gap: 10px; }
 .admin .slot .s { white-space: normal; overflow-wrap: anywhere; text-align: right; max-width: none; font-size: .9rem; }
-.admin .slot .s small { display: block; font-size: .78rem; opacity: .8; font-weight: 400; }
 .admin .slot.tap { cursor: pointer; }
 .admin .slot.tap:hover { border-color: var(--edge); }
 .admin .slot.open { font-weight: 400; cursor: default; }

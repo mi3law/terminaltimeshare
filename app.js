@@ -8,6 +8,10 @@ const SLOT_MINUTES = 15;
 // The backend sends each block's label (the teacher's class names, "Lunch") and slot codes;
 // these fallbacks cover an older backend that doesn't.
 const BLOCK_FALLBACK = { A: 'Block A', L: 'Lunch', B: 'Block B' };
+// Ended slots (rev 1.12): the schedule's `outcome`, or — for a slot that ended between polls —
+// what its last status implies (SPEC §4, §5).
+const OUTCOME_LABEL = { used: 'Used', 'no-show': 'No-show', missed: 'Missed' };
+const OUTCOME_OF_STATUS = { done: 'used', 'no-show': 'no-show', booked: 'missed' };
 const LS_NAME = 'tts.myName';
 const LS_CODE = 'tts.classCode';
 
@@ -127,11 +131,12 @@ function blockHeading(blk) {
   return `${blockLabel(blk)} · ${prettyRange(first, end)}`;
 }
 
-function prettyDate(dateStr) {
+function prettyDateParts(dateStr, opts) {
   const [y, mo, d] = dateStr.split('-').map(Number);
-  return new Date(Date.UTC(y, mo - 1, d))
-    .toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
+  return new Date(Date.UTC(y, mo - 1, d)).toLocaleDateString(undefined, { ...opts, timeZone: 'UTC' });
 }
+
+const prettyDate = (dateStr) => prettyDateParts(dateStr, { weekday: 'short', month: 'short', day: 'numeric' });
 
 /** Compares a slot on dateStr starting at startMin to now: 'future' | 'current' | 'ended'. */
 function phase(dateStr, startMin, now) {
@@ -181,7 +186,16 @@ function slotCell(date, blk, slot, now, myName) {
   const when = phase(date, toMin(slot.start), now);
   let label, kind;
   if (slot.status === 'blocked') { label = 'Blocked'; kind = 'blocked'; }
-  else if (slot.status === 'past' || when === 'ended') { label = 'Past'; kind = 'past'; }
+  else if (slot.status === 'past' || when === 'ended') {
+    // Rev 1.12: who it was and what happened. A slot that ended since the last poll takes its
+    // outcome from the status it had; an older backend sends no name, so it just reads Past.
+    const outcome = OUTCOME_LABEL[slot.outcome || OUTCOME_OF_STATUS[slot.status]];
+    label = slot.displayName && outcome ? `Past — ${slot.displayName} · ${outcome}` : 'Past';
+    kind = 'past';
+  }
+  else if (slot.status === 'done' && when === 'current') {   // done = the session started (SPEC §5)
+    label = `In use — ${slot.displayName || ''}`; kind = 'booked';
+  }
   else if (slot.status === 'done' || slot.status === 'no-show') { label = 'Released'; kind = 'released'; }
   else if (slot.status === 'booked') {
     const mine = myName && slot.displayName === myName;
@@ -194,13 +208,26 @@ function slotCell(date, blk, slot, now, myName) {
   const cell = el(kind === 'open' ? 'button' : 'div', `slot ${kind}`);
   cell.title = `${code} · ${prettyTime(slot.start)} — ${label}`;
   cell.appendChild(el('span', 't', `${code} · ${prettyTime(slot.start)}`));
-  cell.appendChild(el('span', 's', label));
+  const status = cell.appendChild(el('span', 's', label));
+  const moved = movedFromText(slot.movedFrom, date);
+  if (moved && slot.displayName) {                       // a teacher moved this booking (SPEC §13)
+    status.appendChild(el('small', '', moved));
+    cell.title += ` (${moved})`;
+  }
   if (kind === 'open') {
     cell.type = 'button';
     cell.setAttribute('aria-label', `Book ${code}, ${prettyDate(date)} ${prettyTime(slot.start)}`);
     cell.addEventListener('click', () => openBooking(date, blk, slot));
   }
   return cell;
+}
+
+/** "moved from 1:45 PM", or "moved from Sun 1:45 PM" when the original slot was on another date. */
+function movedFromText(mf, date) {
+  if (!mf || !mf.start) return '';
+  const day = mf.date && mf.date !== date
+    ? prettyDateParts(mf.date, { weekday: 'short' }) + ' ' : '';
+  return `moved from ${day}${prettyTime(mf.start)}`;
 }
 
 function renderStamp() {
