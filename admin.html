@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#233e82">
+  <title>CAPS AI Terminal · Teacher</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32.png">
+  <link rel="icon" type="image/png" sizes="64x64" href="assets/favicon.png">
+  <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="admin">
+  <header class="top">
+    <h1 class="wordmark"><img src="assets/uas-globe-white.webp" alt="" width="36" height="36">CAPS AI Terminal · Teacher</h1>
+    <p class="updated" id="updated" aria-live="polite"></p>
+  </header>
+
+  <main>
+    <section id="signin" class="panel" hidden>
+      <form id="signin-form">
+        <h2>Teacher sign-in</h2>
+        <label for="pass">Admin passcode</label>
+        <input id="pass" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" required>
+        <label class="check"><input type="checkbox" id="remember"> Remember this device</label>
+        <p class="hint">Leave this unticked on the kiosk laptop.</p>
+        <p id="signin-error" class="error" role="alert" hidden></p>
+        <div class="actions"><button type="submit" id="signin-submit">Sign in</button></div>
+      </form>
+    </section>
+
+    <div id="banner" class="banner" role="status" hidden></div>
+
+    <section id="app" hidden>
+      <div id="movebar" class="movebar" hidden></div>
+      <nav id="days" class="days" aria-label="Days"></nav>
+      <section id="day" aria-live="polite"></section>
+      <p class="foot"><button type="button" id="signout" class="secondary small">Sign out</button></p>
+    </section>
+  </main>
+
+  <dialog id="dlg"></dialog>
+
+  <script src="exec-url.js"></script>
+  <script src="admin.js"></script>
+</body>
+</html>

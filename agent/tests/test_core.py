@@ -25,16 +25,17 @@ ROSTER = [
 
 
 def sched(d=MON, slots=None, day_blocked=False, class_blocked=(), labels=None):
-    """slots: {("A", 3): ("booked", "Maya R.") | "blocked" | ...}; labels: {"A": "CD", ...}"""
+    """slots: {("A", 3): ("booked", "Maya R.") | "blocked" | ...}; labels: {"A": "CD", ...}.
+    A third tuple item adds rev 1.12 fields, e.g. ("past", "Maya R.", {"outcome": "used"})."""
     slots = slots or {}
     classes = []
     for cls, base in core.BLOCK_START_MIN.items():
         ss = []
         for i in range(1, core.BLOCK_SLOTS[cls] + 1):
             v = slots.get((cls, i), "open")
-            status, name = (v, None) if isinstance(v, str) else v
+            status, name, extra = (((v, None) if isinstance(v, str) else tuple(v)) + ({},))[:3]
             m = base + (i - 1) * 15
-            s = {"i": i, "start": f"{m // 60:02d}:{m % 60:02d}", "status": status}
+            s = {"i": i, "start": f"{m // 60:02d}:{m % 60:02d}", "status": status, **extra}
             if name:
                 s["displayName"] = name
             ss.append(s)
@@ -449,6 +450,119 @@ class BlockedPrecedence(unittest.TestCase):
         self.assertEqual(r.view.mode, IN_SESSION)
         self.assertEqual(r.view.session_end, at("07:50", sec=30))
         self.assertEqual(tick(at("07:50", sec=30), r.state, cache(sched(day_blocked=True))).view.mode, DORMANT)
+
+
+class EndedAndMovedTiles(unittest.TestCase):
+    """Rev 1.12 (§6): ended tiles show the name and USED / NO-SHOW / MISSED; moved tiles show MOVED."""
+
+    MOVED_FROM = {"movedFrom": {"date": MON, "start": "08:00", "code": "A3"}}
+
+    def tags(self, r):
+        return [(row.name, core.row_tag(row, row.i == r.view.slot)) for row in r.view.rows]
+
+    def test_backend_outcomes_show_name_and_word(self):
+        c = cache(sched(slots={("A", 1): ("past", "Maya R.", {"outcome": "used"}),
+                               ("A", 2): ("past", "Sam K.", {"outcome": "no-show"}),
+                               ("A", 3): ("past", "Lee P.", {"outcome": "missed"}),
+                               ("A", 4): "past",                              # nobody had booked it
+                               ("A", 6): ("booked", "Sam K.", self.MOVED_FROM)}))
+        r = tick(at("08:31"), None, c)                    # slot 5 (08:30) is current and open
+        self.assertEqual(self.tags(r), [("Maya R.", "USED"), ("Sam K.", "NO-SHOW"), ("Lee P.", "MISSED"),
+                                        (None, ""), (None, "NOW"), ("Sam K.", "MOVED")])
+        self.assertEqual([row.status for row in r.view.rows[:4]], ["past"] * 4)
+        self.assertEqual((r.view.next_up.name, r.view.next_up.moved), ("Sam K.", True))
+
+    def test_slot_that_ended_since_the_last_poll_uses_the_cached_status(self):
+        c = cache(sched(slots={("A", 1): ("done", "Maya R."), ("A", 2): ("no-show", "Sam K."),
+                               ("A", 3): ("booked", "Lee P.")}))             # fetched while they were live
+        r = tick(at("08:16"), None, c)
+        self.assertEqual(self.tags(r)[:3], [("Maya R.", "USED"), ("Sam K.", "NO-SHOW"), ("Lee P.", "MISSED")])
+
+    def test_own_released_slot_still_cached_as_booked_shows_no_word(self):
+        # Maya started her booking at 08:01 and tapped "I'm done" at 08:12. The cache still says
+        # "booked" (the session_start hasn't come back in a poll yet): no MISSED flash at 08:15.
+        c = cache(sched(slots={("A", 3): ("booked", "Maya R.")}))
+        blk = core.active_block(at("08:01"))
+        st, _ = core.start_session(at("08:01"), None, blk, 3, "booking", "r01", "Maya R.", c["data"])
+        st, _ = core.end_session_now(at("08:12"), st)
+        r = tick(at("08:15", sec=5), st, c)
+        row = r.view.rows[2]
+        self.assertEqual((row.status, row.name, row.outcome, core.row_tag(row, False)), ("past", "Maya R.", None, ""))
+        done = cache(sched(slots={("A", 3): ("done", "Maya R.")}))          # the next poll
+        self.assertEqual(core.row_tag(tick(at("08:15", sec=40), st, done).view.rows[2], False), "USED")
+
+    def test_own_no_show_reads_no_show_once_the_poll_says_so(self):
+        c = cache(sched(slots={("A", 3): ("booked", "Maya R.")}))
+        st = tick(at("08:00"), None, c).state
+        r = tick(at("08:05"), st, c)
+        self.assertEqual([e["type"] for e in r.events], ["no_show"])
+        self.assertEqual(core.row_tag(tick(at("08:16"), r.state, c).view.rows[2], False), "")
+        polled = cache(sched(slots={("A", 3): ("past", "Maya R.", {"outcome": "no-show"})}))
+        self.assertEqual(core.row_tag(tick(at("08:16"), r.state, polled).view.rows[2], False), "NO-SHOW")
+
+    def test_teacher_mode_during_a_booked_slot_reads_missed_not_no_show(self):
+        c = cache(sched(slots={("A", 3): ("booked", "Maya R.")}))
+        blk = core.active_block(at("08:00"))
+        st = tick(at("08:00"), None, c).state
+        st, _ = core.enter_teacher(at("08:01"), st, blk)          # class content starts: the pause
+        events = []
+        for t in ("08:05", "08:10", "08:14"):
+            r = tick(at(t), st, c)
+            st, events = r.state, events + r.events
+            self.assertEqual(r.view.mode, TEACHER)
+        st, _ = core.rearm(at("08:16"), st, blk)
+        r = tick(at("08:16"), st, c)
+        self.assertEqual([e["type"] for e in events + r.events], [], "no no-show fired while paused")
+        self.assertEqual(self.tags(r)[2], ("Maya R.", "MISSED"))
+        self.assertTrue(r.view.walkup_allowed)
+
+    def test_now_wins_over_moved_and_blocked_shows_nothing(self):
+        c = cache(sched(slots={("A", 3): ("booked", "Maya R.", self.MOVED_FROM), ("A", 4): "blocked",
+                               ("A", 1): "blocked"}))
+        r = tick(at("08:02"), None, c)
+        self.assertEqual(r.view.mode, RESERVED)
+        self.assertEqual(self.tags(r)[:4], [(None, ""), (None, ""), ("Maya R.", "NOW"), (None, "")])
+        self.assertEqual(r.view.rows[0].status, "blocked", "an ended blocked slot stays Blocked, with no name")
+
+    def test_older_backend_without_the_new_fields(self):
+        # Before the rev 1.12 backend is deployed: ended slots arrive as "past" with no name or outcome.
+        c = cache(sched(slots={("A", 1): "past", ("A", 2): "past", ("A", 4): ("booked", "Sam K.")}))
+        r = tick(at("08:01"), None, c)
+        self.assertEqual(self.tags(r), [(None, ""), (None, ""), (None, "NOW"), ("Sam K.", ""), (None, ""), (None, "")])
+        self.assertTrue(r.view.walkup_allowed)
+
+
+class StartMySession(unittest.TestCase):
+    """Rev 1.12 (§6): "Start my session" re-fetches first; a just-moved slot goes to its new holder."""
+
+    def setUp(self):
+        self.before = cache(sched(slots={("A", 3): ("booked", "Maya R.")}))
+        r = tick(at("08:01"), None, self.before)
+        self.state, self.key, self.name = r.state, core.slot_key(r.view.block, r.view.slot), r.view.reserved_name
+        self.assertEqual((r.view.mode, self.name), (RESERVED, "Maya R."))
+
+    def test_same_holder_after_the_refetch_starts(self):
+        r = tick(at("08:01", sec=2), self.state, self.before)
+        self.assertTrue(core.start_allowed(r.view, self.key, self.name))
+
+    def test_slot_moved_to_someone_else_rerenders_for_the_new_holder(self):
+        moved = cache(sched(slots={("A", 3): ("booked", "Sam K."), ("A", 4): ("booked", "Maya R.")}))
+        r = tick(at("08:01", sec=2), self.state, moved)
+        self.assertEqual((r.view.mode, r.view.reserved_name), (RESERVED, "Sam K."))
+        self.assertFalse(core.start_allowed(r.view, self.key, self.name), "Maya must not start Sam's slot")
+        self.assertTrue(core.start_allowed(r.view, self.key, "Sam K."))
+        self.assertEqual(r.view.no_show_at, at("08:06", sec=2), "the new holder gets a fresh 5 minutes")
+
+    def test_booking_moved_away_leaves_the_slot_open_and_does_not_start(self):
+        r = tick(at("08:01", sec=2), self.state, cache(sched(slots={("A", 5): ("booked", "Maya R.")})))
+        self.assertEqual((r.view.mode, r.view.walkup_allowed), (LOCKED, True))
+        self.assertFalse(core.start_allowed(r.view, self.key, self.name))
+        self.assertFalse(core.start_allowed(None, self.key, self.name))
+
+    def test_slot_rolled_over_while_checking_does_not_start(self):
+        c = cache(sched(slots={("A", 3): ("booked", "Maya R."), ("A", 4): ("booked", "Maya R.")}))
+        r = tick(at("08:15"), self.state, c)
+        self.assertFalse(core.start_allowed(r.view, self.key, self.name))
 
 
 class Health(unittest.TestCase):

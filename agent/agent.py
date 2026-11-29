@@ -438,7 +438,9 @@ def on_screen(x: int, y: int, w: int, h: int, area: tuple) -> tuple[int, int]:
 
 
 def row_label(r: core.SlotRow) -> str:
-    return {"open": "Open", "blocked": "Blocked", "past": "—", "released": "Released", "done": "Released",
+    if r.status == "past":
+        return r.name or "—"                    # ended: who had it (rev 1.12); the corner says what happened
+    return {"open": "Open", "blocked": "Blocked", "released": "Released", "done": "Released",
             "no-show": "Released", "unknown": "?"}.get(r.status, r.name or "Booked")
 
 
@@ -705,7 +707,7 @@ class LockScreen:
         h = 2 * pad + self._ls("tile_code") + self._ls("tile_time") + self._ls("tile_label") + 8 * s
         x = cx - (n * w + (n - 1) * gap) / 2
         ink = {"open": GOLD, "booked": FG, "blocked": BLOCKED_FG, "released": MUTED, "past": DIM, "unknown": MUTED}
-        for code, start, label, kind, now in rows:
+        for code, start, label, kind, now, tag in rows:
             past = kind == "past" and not now
             fill, edge, lw = ((SCHOOL_BLUE, RING_GOLD, max(1, round(2 * s))) if now else
                               (TILE_PAST, LINE_DIM, 1) if past else (TILE, LINE, 1))
@@ -713,9 +715,12 @@ class LockScreen:
             ty = y + pad
             cv.create_text(x + pad, ty, text=code, font=self.fonts["tile_code"], anchor="nw", tags=T,
                            fill=RING_GOLD if now else DIM if past else MUTED)
-            if now:
-                cv.create_text(x + w - pad, ty, text=spaced("now"), font=self.fonts["tile_code"], fill=RING_GOLD,
-                               anchor="ne", tags=T)
+            # The corner word: NOW, or USED / NO-SHOW / MISSED on an ended tile, MOVED on a moved booking.
+            # Only NOW is letter-spaced: the longer words must fit beside the slot code.
+            corner = spaced(tag) if now else tag
+            if corner and (now or self.fonts["tile_code"].measure(code + "  " + corner) <= w - 2 * pad):
+                cv.create_text(x + w - pad, ty, text=corner, font=self.fonts["tile_code"], anchor="ne", tags=T,
+                               fill=RING_GOLD if now else DIM if past else MUTED)
             ty += self._ls("tile_code") + 4 * s
             cv.create_text(x + pad, ty, text=start, font=self.fonts["tile_time"], fill=DIM if past else FG,
                            anchor="nw", tags=T)
@@ -894,6 +899,7 @@ class KioskApp:
         self.drift: Optional[float] = None
         self.events_failing = False
         self.walkup: Optional[dict] = None
+        self.starting: Optional[dict] = None       # "Start my session" tapped: waiting for the re-fetch
         self.chimed: tuple = (None, None)
         self.blackouts: list = []
         self.blackout_regions: Optional[list] = None
@@ -1081,6 +1087,9 @@ class KioskApp:
             if w and w["stage"] == "checking" and seq >= w["seq"]:
                 self.tick()                                   # re-evaluate with the fresh schedule
                 self._walkup_to_picking()
+            if self.starting and seq >= self.starting["seq"]:
+                self.tick()                                   # a teacher's move may have changed the holder
+                self._start_booking()
         elif kind == "events_failing":
             self.events_failing = msg[1]
             log.warning("Events failing = %s", self.events_failing)
@@ -1107,6 +1116,8 @@ class KioskApp:
         if w and (v.mode != core.LOCKED or not v.walkup_allowed or not v.slot or
                   core.slot_key(v.block, v.slot) != w["key"]):
             self.walkup = None
+        if self.starting and v.mode != core.RESERVED:        # the slot ended or changed while checking
+            self.starting = None
 
         if v.mode in (core.LOCKED, core.RESERVED):
             self._hide(self.pill)
@@ -1144,7 +1155,9 @@ class KioskApp:
         if v.mode == core.RESERVED:
             m.update(icon="person", status="Reserved for", name=v.reserved_name or "a booking",
                      primary="Start my session")
-            if v.no_show_at:
+            if self.starting:                                 # re-fetching before the start (rev 1.12)
+                m.update(primary=None, note="Checking the schedule…")
+            elif v.no_show_at:
                 left = (v.no_show_at - v.now).total_seconds()
                 m["countdown"] = f"Tap Start within {fmt_left(left)} or the slot releases"
             else:
@@ -1160,7 +1173,7 @@ class KioskApp:
             m["note"] = (f"Walk-ups and bookings start at {fmt_time(blk.start)}" if v.slot is None and v.now < blk.start
                          else v.note)
         m["rows"] = [(core.slot_code(self.cache, blk.cls, r.i), fmt_time(r.start), row_label(r), row_kind(r),
-                      r.i == v.slot) for r in v.rows]
+                      r.i == v.slot, core.row_tag(r, r.i == v.slot)) for r in v.rows]
         nu = v.next_up
         m["next_up"] = "Next up  ·  " + (f"{fmt_time(nu.start)}  ·  {nu.name or 'Booked'}" if nu and nu.status == "booked"
                                          else f"{fmt_time(nu.start)}  ·  Blocked" if nu else "nothing booked")
@@ -1175,6 +1188,9 @@ class KioskApp:
                 time.monotonic() - self.walkup["since"] > WALKUP_CHECK_TIMEOUT:
             log.info("Walk-up re-fetch timed out — proceeding from cache (offline)")
             self._walkup_to_picking()
+        if self.starting and time.monotonic() - self.starting["since"] > WALKUP_CHECK_TIMEOUT:
+            log.info("Start re-fetch timed out — proceeding from cache (offline)")
+            self._start_booking()
 
     def _pass_msg(self) -> str:
         if time.time() < self.lockout_until:
@@ -1360,18 +1376,35 @@ class KioskApp:
         if v is None:
             return
         if v.mode == core.RESERVED:
-            now = datetime.now()
-            rid = core.roster_id_for(self.cache, v.block.cls, v.reserved_name)
-            st, evs = core.start_session(now, self.state, v.block, v.slot, "booking", rid, v.reserved_name or "",
-                                         self._sched_today())
-            log.info("Booked session started: %s %s%s", v.reserved_name, v.block.cls, v.slot)
-            self._commit(st, evs)
-            self.tick()
+            # Fresh fetch first, like the walk-up button (rev 1.12): if a teacher's move changed who
+            # holds this slot, the screen re-renders for the new holder instead of starting.
+            if not self.starting:
+                self.starting = {"seq": self.poller.request(), "key": core.slot_key(v.block, v.slot),
+                                 "name": v.reserved_name, "since": time.monotonic()}
+                self._render_overlay(v)
         elif v.mode == core.LOCKED and v.walkup_allowed and v.slot and not self.walkup:
             # Fresh fetch first: if the slot was just booked by phone, the booker gets it instead.
             self.walkup = {"stage": "checking", "seq": self.poller.request(),
                            "key": core.slot_key(v.block, v.slot), "since": time.monotonic()}
             self._render_overlay(v)
+
+    def _start_booking(self) -> None:
+        """After the re-fetch (or its timeout, when offline): start the booked session if the slot
+        is still reserved for the student who tapped Start."""
+        s, v = self.starting, self.view
+        self.starting = None
+        if not s:
+            return
+        if not core.start_allowed(v, s["key"], s["name"]):
+            log.info("Start cancelled: %s is no longer reserved for %s", s["key"], s["name"])
+            self._rerender()
+            return
+        rid = core.roster_id_for(self.cache, v.block.cls, v.reserved_name)
+        st, evs = core.start_session(datetime.now(), self.state, v.block, v.slot, "booking", rid,
+                                     v.reserved_name or "", self._sched_today())
+        log.info("Booked session started: %s %s%s", v.reserved_name, v.block.cls, v.slot)
+        self._commit(st, evs)
+        self.tick()
 
     def _walkup_to_picking(self) -> None:
         v = self.view

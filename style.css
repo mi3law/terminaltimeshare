@@ -78,6 +78,7 @@ main { padding: 0 16px 32px; max-width: 1200px; margin: 0 auto; }
 .slot { min-width: 0; }
 .slot .t { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .slot .s { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slot .s small { display: block; font-size: .78rem; opacity: .8; font-weight: 400; overflow: hidden; text-overflow: ellipsis; }
 .block ol > li { min-width: 0; }
 /* Five narrow day columns: stack time over status so names never spill into the next day. */
 @media (min-width: 900px) {
@@ -89,7 +90,7 @@ main { padding: 0 16px 32px; max-width: 1200px; margin: 0 auto; }
 .slot.open:focus-visible { outline: 3px solid var(--gold); outline-offset: 1px; }
 .slot.mine { background: var(--mine-bg); color: var(--mine); font-weight: 600; }
 .slot.blocked { background: var(--blocked-bg); color: var(--blocked); }
-.slot.past { opacity: .45; }
+.slot.past { opacity: .55; }
 .slot.released, .slot.now { background: var(--warn-bg); color: var(--warn); }
 
 button {
@@ -113,3 +114,66 @@ dialog select, dialog input {
 }
 .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
 .error { color: #ffb4a6; margin: 10px 0 0; }
+
+/* ---- Teacher admin page (admin.html, rev 1.12). Same look; phone-first: one day at a time. ---- */
+.admin main { max-width: 640px; }
+.admin .top { max-width: 640px; }
+.hint { color: var(--muted); font-size: .85rem; margin: 6px 0; }
+.panel h2 { margin: 0 0 4px; font-size: 1.1rem; }
+.panel label { display: block; font-size: .85rem; color: var(--muted); margin: 10px 0 4px; }
+.panel input[type="password"] {
+  width: 100%; font: inherit; padding: 10px; border-radius: 8px;
+  border: 1px solid var(--edge); background: var(--navy); color: var(--ink);
+}
+label.check { display: flex; align-items: center; gap: 10px; min-height: 44px; color: var(--ink); font-size: 1rem; margin-bottom: 0; }
+label.check input { width: 22px; height: 22px; flex: none; accent-color: var(--gold); }
+button.small { min-height: 40px; padding: 0 14px; font-size: .85rem; }
+
+.days { display: flex; gap: 6px; overflow-x: auto; padding: 4px 0 10px; scrollbar-width: none; }
+.days button {
+  flex: none; min-height: 44px; padding: 0 14px; background: transparent; color: var(--ink);
+  border: 1px solid var(--edge); font-weight: 600; font-size: .9rem; white-space: nowrap;
+}
+.days button.old { color: var(--muted); border-style: dashed; }
+.days button.off { text-decoration: line-through; }
+.days button.sel { background: var(--gold); color: var(--navy); border: 1px solid var(--gold); }
+
+.bar { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.bar h2, .bar h3 { margin: 0; }
+.tools { display: flex; flex-wrap: wrap; gap: 6px; }
+.tag {
+  display: inline-block; margin: 0 0 8px; padding: 2px 10px; border-radius: 999px;
+  background: var(--blocked-bg); color: var(--blocked); font-size: .85rem; font-weight: 600;
+}
+.day.blocked .tag { background: var(--navy); }
+
+.admin .slot { min-height: 48px; align-items: center; flex-direction: row; gap: 10px; }
+.admin .slot .s { white-space: normal; overflow-wrap: anywhere; text-align: right; max-width: none; font-size: .9rem; }
+.admin .slot.tap { cursor: pointer; }
+.admin .slot.tap:hover { border-color: var(--edge); }
+.admin .slot.open { font-weight: 400; cursor: default; }
+.admin .slot.open.tap { font-weight: 600; cursor: pointer; }
+.admin .slot.past { opacity: .7; }
+.admin .slot.conflict { background: var(--warn-bg); color: var(--warn); border-color: var(--warn); font-weight: 600; }
+.admin .slot.dim { opacity: .3; }
+.admin .slot.target { border: 2px dashed var(--gold); opacity: 1; }
+
+.movebar {
+  position: sticky; top: 0; z-index: 2; display: flex; gap: 10px; align-items: center; justify-content: space-between;
+  margin: 0 0 8px; padding: 10px 12px; border-radius: var(--radius);
+  background: var(--mine-bg); color: var(--mine); font-weight: 600; font-size: .9rem;
+}
+.movebar[hidden] { display: none; }
+.movebar button { flex: none; }
+.foot { margin: 16px 0 0; text-align: right; }
+
+dialog:focus-visible { outline: none; }
+dialog .dbody p { margin: 0 0 8px; }
+dialog .who { font-weight: 700; margin-top: 4px; }
+.warnline { background: var(--warn-bg); color: var(--warn); border-radius: 8px; padding: 8px 10px; }
+.menu { display: grid; gap: 8px; }
+.menu p { margin: 0; }
+.menu button { width: 100%; border-radius: 10px; text-align: left; }
+ul.plan { margin: 0 0 10px; padding-left: 20px; }
+ul.plan li { margin: 2px 0; }
+dialog .actions { flex-wrap: wrap; }

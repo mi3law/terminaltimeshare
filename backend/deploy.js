@@ -45,10 +45,10 @@ function carrySettings(repoText, liveText) {
   return { text, carried, missing };
 }
 
-/** The deployment id inside app.js's EXEC_URL: the deployment the booking page calls. */
-function deploymentId(appJs) {
-  const m = appJs.match(/script\.google\.com\/macros\/s\/([A-Za-z0-9_-]+)\/exec/);
-  if (!m || /PASTE/i.test(m[1])) throw new Error('app.js has no EXEC_URL deployment id yet (README §4).');
+/** The deployment id inside exec-url.js's EXEC_URL: the deployment the pages call. */
+function deploymentId(urlJs) {
+  const m = urlJs.match(/script\.google\.com\/macros\/s\/([A-Za-z0-9_-]+)\/exec/);
+  if (!m || /PASTE/i.test(m[1])) throw new Error('exec-url.js has no EXEC_URL deployment id yet (README §4).');
   return m[1];
 }
 
@@ -64,9 +64,9 @@ async function main() {
   if (!fs.existsSync(ID_FILE)) throw new Error('No backend/script-id.txt yet. One-time setup: README §8.');
   const scriptId = read(ID_FILE).trim();
   if (!/^[A-Za-z0-9_-]{20,}$/.test(scriptId)) throw new Error('backend/script-id.txt should hold just the Script ID.');
-  const appJs = read(path.join(REPO, 'app.js'));
-  const depId = deploymentId(appJs);
-  const execUrl = appJs.match(/https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec/)[0];
+  const urlJs = read(path.join(REPO, 'exec-url.js'));
+  const depId = deploymentId(urlJs);
+  const execUrl = urlJs.match(/https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec/)[0];
   try {
     execFileSync('clasp', ['--version'], { stdio: 'ignore' });
   } catch (e) {
