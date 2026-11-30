@@ -28,11 +28,23 @@
       <li>Cancel from your confirmation email</li>
     </ul>
 
+    <div id="teacherbar" class="teacherbar" hidden>
+      <span>Teacher mode</span>
+      <span class="tools">
+        <button type="button" id="teacher-signout" class="secondary small">Sign out</button>
+      </span>
+    </div>
+
     <div id="banner" class="banner" role="status" hidden></div>
     <section id="cancel-panel" class="panel" hidden aria-live="polite"></section>
 
     <section id="grid" class="grid" aria-label="Booking grid"></section>
+
+    <p class="foot"><button type="button" id="teacher-link" class="quiet">Teacher</button></p>
   </main>
+
+  <div id="toast" class="banner toast" role="status" hidden></div>
+  <dialog id="t-dialog"></dialog>
 
   <dialog id="book-dialog">
     <form method="dialog" id="book-form">

@@ -153,6 +153,12 @@ async function refresh() {
   render();
 }
 
+/** After a write: never settle for a fetch that started before it. */
+async function refreshFresh() {
+  while (inFlight) await new Promise((r) => setTimeout(r, 100));
+  await refresh();
+}
+
 function scheduleNextPoll() {
   clearTimeout(pollTimer);
   const delay = POLL_MS + (Math.random() * 2 - 1) * POLL_JITTER_MS;
@@ -282,7 +288,7 @@ function renderDay() {
   else if (day.date >= view.today) head.appendChild(btn('Block day', 'secondary small', () => blockDialog(day, null)));
   card.appendChild(head);
   if (day.blockedInfo) card.appendChild(el('p', 'tag', `Blocked all day${day.blockedInfo.reason ? ' — ' + day.blockedInfo.reason : ''}`));
-  if (!inWindow) card.appendChild(el('p', 'hint', 'A past day: you can still lose slots (bookings move to today or later), move, cancel or forgive.'));
+  if (!inWindow) card.appendChild(el('p', 'hint', 'A past day: you can still block slots that class time took (their bookings move to today or later), move, cancel or forgive.'));
 
   for (const blk of day.classes) {
     const sec = el('section', 'block');
@@ -291,7 +297,7 @@ function renderDay() {
     const end = toMin(blk.slots[blk.slots.length - 1].start) + SLOT_MINUTES;
     bh.appendChild(el('h3', '', `${blk.label} · ${prettyRange(first, end)}`));
     const tools = el('div', 'tools');
-    tools.appendChild(btn('Lose slots…', 'secondary small', () => loseDialog(day, blk)));
+    tools.appendChild(btn('Block slots…', 'secondary small', () => loseDialog(day, blk)));   // SPEC §13.3 "Lose slots"
     const info = blk.blockedInfo;
     if (info && info.level === 'block') {
       tools.appendChild(btn('Unblock', 'secondary small', () => unblock({ date: day.date, class: blk.class }, `${blk.label}, ${prettyDate(day.date)}`)));
@@ -302,7 +308,11 @@ function renderDay() {
     sec.appendChild(bh);
     if (info && info.level === 'block') sec.appendChild(el('p', 'tag', `Blocked${info.reason ? ' — ' + info.reason : ''}`));
     const list = el('ol');
-    for (const slot of blk.slots) list.appendChild(el('li')).appendChild(slotCell(day, blk, slot));
+    for (const slot of blk.slots) {
+      const li = list.appendChild(el('li', 'row'));
+      li.appendChild(slotCell(day, blk, slot));
+      if (!moving) li.appendChild(slotToggle(day, blk, slot) || el('span', 'toggle-gap'));
+    }
     sec.appendChild(list);
     card.appendChild(sec);
   }
@@ -356,8 +366,31 @@ function slotCell(day, blk, slot) {
 
 function slotHasActions(day, slot) {
   if (slot.bookingId) return true;
-  if (slot.blocked) return slot.blocked.level === 'slot';
+  if (slot.blocked) return false;                                  // blocking and unblocking are on the toggle
   return !slot.started && view.window.includes(day.date);          // an open slot: makeup booking
+}
+
+const busy = new Set();       // "date|class|slot" toggles with a request in flight
+const slotKey = (day, blk, slot) => `${day.date}|${blk.class}|${slot.i}`;
+
+/** A booking the Block toggle would move (SPEC §13.3 step 2). */
+const slotMayMove = (slot) => bookingsIn(slot).some((p) => p.status === 'booked' || p.status === 'no-show');
+
+/** The Block / Unblock toggle beside a slot (rev 1.13): one tap, no menu. None where a wider block (the
+ *  whole block or day) covers the slot — unblock that from its header — or for an ended slot with nothing
+ *  in it to move (blocking it would do nothing). */
+function slotToggle(day, blk, slot) {
+  if (slot.blocked && slot.blocked.level !== 'slot') return null;
+  const on = !!slot.blocked;
+  if (slot.ended && !on && !slotMayMove(slot)) return null;
+  const working = busy.has(slotKey(day, blk, slot));
+  const where = `${slot.code} · ${prettyDate(day.date)} · ${prettyTime(slot.start)}`;
+  const b = btn(working ? '…' : on ? 'Unblock' : 'Block', `toggle${on ? ' on' : ''}`,
+    () => (on ? unblockOneSlot(day, blk, slot, where) : blockOneSlot(day, blk, slot, where)));
+  b.disabled = working;
+  b.setAttribute('aria-pressed', String(on));
+  b.setAttribute('aria-label', `${on ? 'Unblock' : 'Block'} ${where}`);
+  return b;
 }
 
 // -------------------------------------------------------------- dialogs ----
@@ -393,7 +426,7 @@ async function run(op, extra, okText, who) {
   const res = await admin(op, extra);
   if (res.ok) showBanner(okText(res) + emailNote(res), res.emailsFailed ? 'warn' : '');
   else if (token) showBanner(errorText(res, who), 'error');
-  if (token) refresh();
+  if (token) refreshFresh();
   return res;
 }
 
@@ -423,17 +456,10 @@ function slotMenu(day, blk, slot) {
     }
     if (p.status === 'done') menu.appendChild(el('p', 'hint', "Used: it can't be moved. If class time cut it short, add a makeup booking in an open slot."));
   }
-  if (!people.length && !slot.blocked) {
+  if (!people.length && !slot.blocked && !slot.started && view.window.includes(day.date)) {
     menu.appendChild(btn('Add makeup booking…', '', () => makeupDialog(day, blk, slot, where)));
   }
-  if (slot.blocked && slot.blocked.level === 'slot') {
-    menu.appendChild(btn('Unblock this slot', 'secondary', () => {
-      closeDialog();
-      unblock({ date: day.date, class: blk.class, slot: slot.i }, where);
-    }));
-  } else if (slot.blocked) {
-    menu.appendChild(el('p', 'hint', WIDER[slot.blocked.level]));
-  }
+  if (slot.blocked && slot.blocked.level !== 'slot') menu.appendChild(el('p', 'hint', WIDER[slot.blocked.level]));
   body.appendChild(menu);
   const actions = el('div', 'actions');
   actions.appendChild(btn('Close', 'secondary', closeDialog));
@@ -531,10 +557,59 @@ async function confirmMove(day, blk, slot, target) {
 
 // ------------------------------------------------------------ lose slots ----
 
+/** The planId of "block this slot, nobody moves" (SPEC §13.3 step 9), computed here so a plain block is
+ *  one request. The backend still recomputes the plan: a wrong guess answers plan_changed and writes nothing. */
+async function emptyPlanId(req) {
+  try {
+    const text = JSON.stringify([req.date, req.class, req.from, req.to, [req.from], [], []]);
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(buf)).map((x) => x.toString(16).padStart(2, '0')).join('');
+  } catch (e) {
+    return '';
+  }
+}
+
+/** The toggle, off → on. Nobody to move → blocked at once (the toggle undoes it); a booking in the slot →
+ *  the plan is shown first, as for a range, because a student gets moved and emailed. */
+async function blockOneSlot(day, blk, slot, where) {
+  const key = slotKey(day, blk, slot);
+  const req = { date: day.date, class: blk.class, from: slot.i, to: slot.i };
+  const title = `Block ${where}`;
+  busy.add(key);
+  render();
+  if (slotMayMove(slot)) {
+    const plan = await admin('losePreview', req);
+    busy.delete(key);
+    render();
+    if (!token) return;
+    if (!plan.ok) return showBanner(errorText(plan), 'error');
+    return losePlanDialog(title, day, blk, req, DEFAULT_REASON, plan, false);
+  }
+  await applyLose(title, day, blk, req, DEFAULT_REASON, await emptyPlanId(req), true);
+  busy.delete(key);
+  render();
+}
+
+/** The toggle, on → off: clears this slot's own block. */
+async function unblockOneSlot(day, blk, slot, where) {
+  const key = slotKey(day, blk, slot);
+  busy.add(key);
+  render();
+  const res = await admin('unblock', { date: day.date, class: blk.class, slot: slot.i });
+  if (token) {
+    if (!res.ok) showBanner(errorText(res), 'error');
+    else if (res.stillBlocked) showBanner(`Unblocked ${where}. ${WIDER[res.stillBlocked]}`, 'warn');
+    else showBanner('');
+    await refreshFresh();
+  }
+  busy.delete(key);
+  render();
+}
+
 function loseDialog(day, blk) {
-  const title = `Lose slots · ${blk.label} · ${prettyDate(day.date)}`;
+  const title = `Block slots · ${blk.label} · ${prettyDate(day.date)}`;
   const body = openDialog(title);
-  body.appendChild(el('p', 'hint', 'For slots that class time took (or will take). They get blocked, and the bookings in them slide later in the same order.'));
+  body.appendChild(el('p', 'hint', 'For slots that class time took (or will take). Nobody can book them, and anyone already booked in them moves later in the same order and gets an email.'));
   const mk = (id, text) => {
     const l = el('label', '', text);
     l.htmlFor = id;
@@ -544,8 +619,8 @@ function loseDialog(day, blk) {
     body.append(l, s);
     return s;
   };
-  const first = mk('lose-from', 'First lost slot');
-  const last = mk('lose-to', 'Last lost slot');
+  const first = mk('lose-from', 'First slot to block');
+  const last = mk('lose-to', 'Last slot to block');
   const current = blk.slots.find((x) => x.started && !x.ended);
   if (current) first.value = last.value = current.i;
   first.addEventListener('change', () => { if (Number(last.value) < Number(first.value)) last.value = first.value; });
@@ -564,7 +639,7 @@ function loseDialog(day, blk) {
   actions.appendChild(btn('Back', 'secondary', closeDialog));
   const go = btn('Preview', '', async () => {
     const req = { date: day.date, class: blk.class, from: Number(first.value), to: Number(last.value) };
-    if (req.from > req.to) { err.textContent = 'The last lost slot is before the first.'; err.hidden = false; return; }
+    if (req.from > req.to) { err.textContent = 'The last slot is before the first.'; err.hidden = false; return; }
     go.disabled = true;
     const plan = await admin('losePreview', req);
     go.disabled = false;
@@ -608,24 +683,39 @@ function losePlanDialog(title, day, blk, req, reason, plan, changed) {
   actions.appendChild(btn('Back', 'secondary', closeDialog));
   if (!nothing) {
     const n = plan.moves.length;
-    const go = btn(n ? `Lose slots + email ${n}` : 'Lose slots', '', async () => {
+    const go = btn(n ? `Block + email ${n}` : 'Block', '', () => {
       go.disabled = true;
-      const res = await admin('loseApply', { ...req, reason, planId: plan.planId });
-      if (!token) return;
-      if (res.error === 'plan_changed') return losePlanDialog(title, day, blk, req, reason, res.plan, true);
-      closeDialog();
-      if (res.ok) {
-        const left = res.unplaced.length ? ` ${res.unplaced.length} could not be placed — see the list on the day.` : '';
-        showBanner(`Lost slots ${code(req.from)}${req.to > req.from ? '–' + code(req.to) : ''}: ${res.moves.length} moved.${left}${emailNote(res)}`,
-          res.emailsFailed || res.unplaced.length ? 'warn' : '');
-      } else {
-        showBanner(errorText(res), 'error');
-      }
-      refresh();
+      applyLose(title, day, blk, req, reason, plan.planId);
     });
     actions.appendChild(go);
   }
   body.appendChild(actions);
+}
+
+/** Applies a plan. If the schedule changed meanwhile, shows the new plan instead (SPEC §13.3 step 9).
+ *  auto (the one-tap toggle): nothing in the plan needs the teacher's eye, so a stale planId is just retried. */
+async function applyLose(title, day, blk, req, reason, planId, auto) {
+  const code = (i) => blk.slots[i - 1].code;
+  let res = await admin('loseApply', { ...req, reason, planId });
+  if (!token) return;
+  if (res.error === 'plan_changed' && auto && !res.plan.moves.length && !res.plan.unplaced.length) {
+    if (!res.plan.toBlock.length) return refreshFresh();            // already blocked: just show it
+    res = await admin('loseApply', { ...req, reason, planId: res.plan.planId });
+    if (!token) return;
+  }
+  if (res.error === 'plan_changed') { showBanner(''); return losePlanDialog(title, day, blk, req, reason, res.plan, true); }
+  if (!auto) closeDialog();
+  if (!res.ok) {
+    showBanner(errorText(res), 'error');
+  } else if (auto && !res.moves.length && !res.unplaced.length && !res.emailsFailed) {
+    showBanner('');                                                 // the row turning to Blocked says it
+  } else {
+    const moved = res.moves.length ? ` ${res.moves.length} moved.` : '';
+    const left = res.unplaced.length ? ` ${res.unplaced.length} could not be placed — see the list on the day.` : '';
+    showBanner(`Blocked ${code(req.from)}${req.to > req.from ? '–' + code(req.to) : ''}.${moved}${left}${emailNote(res)}`,
+      res.emailsFailed || res.unplaced.length ? 'warn' : '');
+  }
+  await refreshFresh();
 }
 
 // --------------------------------------------------------- block, unblock ---
@@ -634,7 +724,7 @@ function blockDialog(day, blk) {
   const what = blk ? `${blk.label}, ${prettyDate(day.date)}` : `all of ${prettyDate(day.date)}`;
   const body = openDialog(`Block ${what}`);
   body.appendChild(el('p', 'hint', blk
-    ? 'Nobody can book this block, and the kiosk stays asleep for it. To keep students\' places instead, use Lose slots on all its slots.'
+    ? 'Nobody can book this block, and the kiosk stays asleep for it. To keep students\' places instead, use Block slots… on all its slots.'
     : 'Nobody can book this day, and the kiosk stays asleep all day.'));
   const l = el('label', '', 'Reason (optional)');
   l.htmlFor = 'block-reason';
