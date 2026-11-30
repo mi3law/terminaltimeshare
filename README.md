@@ -307,7 +307,7 @@ Today's slots that have ended show who had them and what happened: **Used**, **N
 
 ### 4.1 Teacher admin page
 
-The admin page is `admin.html`, next to the booking page: `https://YOUR-GITHUB-USERNAME.github.io/terminaltimeshare/admin.html`. It isn't linked from the booking page, but its code is public like the rest of the repo: **the passcode is what protects it**.
+The admin page is `admin.html`, next to the booking page: `https://YOUR-GITHUB-USERNAME.github.io/terminaltimeshare/admin.html`. Students never see a link to it (the booking page links there only while you're signed in as teacher), but its code is public like the rest of the repo: **the passcode is what protects it**.
 
 One-time setup:
 
@@ -321,17 +321,20 @@ What it does (the page shows one day at a time, from 5 school days back to the e
 
 | You want to… | On the admin page |
 |---|---|
-| Class time ate some slots (or will) | The block's **Lose slots…** → first and last lost slot, a reason → **Preview** → check who moves where → confirm. The slots are blocked and each booking slides later in the same order; whoever doesn't fit goes to the first open slot of the same block on the next school day they have nothing booked. Each moved student gets an email. |
+| Block one slot | Tap **Block** beside it. An empty slot is blocked at once, and the button turns to **Unblock**. If a student is booked there, you first see where they would move; nothing happens until you confirm. |
+| Class time ate some slots (or will) | The block's **Block slots…** → first and last slot, a reason → **Preview** → check who moves where → confirm. The slots are blocked and each booking slides later in the same order; whoever doesn't fit goes to the first open slot of the same block on the next school day they have nothing booked. Each moved student gets an email. |
 | Move one booking, or swap two | Tap the booking → **Move…** → tap the new slot (other days too; slots it can't go to are dimmed) → confirm. Tapping a slot someone else holds offers a swap. |
 | Give a student extra time | Tap an open slot → **Add makeup booking…** → pick the student. The one exception to 1 booking per day. |
 | Cancel a booking | Tap it → **Cancel + email**. |
 | Forgive a no-show | Tap it → **Forgive → mark done** (day stays used) or **→ cancel** (they can book again that day). |
 | Block a day or a block | **Block day** / **Block this block**. If bookings are in the way it lists them and offers **Cancel them and email** or **Leave them**. |
-| Unblock | **Unblock day** / **Unblock** on the block / tap a blocked slot → **Unblock this slot**. Nobody who was moved is moved back. |
+| Unblock | **Unblock** beside the slot / **Unblock day** / **Unblock** on the block. Nobody who was moved is moved back. |
 
 Every action that emails students tells you who gets what before you confirm, and afterwards says if an email failed. **Sign out** forgets the passcode on that device only; to sign out everywhere, change `adminPasscode` in the Sheet.
 
 Five wrong passcodes lock sign-in for 10 minutes (for everyone, since the backend can't tell devices apart). The Sheet and its Timeshare menu work throughout.
+
+**Blocking from the booking page (teacher mode).** You don't need the admin page just to block or unblock a slot. On the booking page, tap **Teacher** at the very bottom and sign in with the same passcode. A **Block / Unblock** button then appears beside every slot, working exactly as on the admin page, and a bar at the top has **Sign out** and a link to the admin page. Signing in on either page signs you in on both. Students who tap Teacher only get the passcode prompt, and wrong guesses there count towards the same 10-minute lockout.
 
 ---
 
@@ -421,7 +424,7 @@ Re-add the test students (`addTestStudents`), then check off each item (SPEC §1
 Rev 1.12 (SPEC §11.5), with the admin page open on your phone:
 
 - [ ] **Sign in / remember / sign out:** a wrong passcode is refused; the right one with **Remember** ticked survives closing the tab; **Sign out** returns to the sign-in box.
-- [ ] **Lose slots from the phone:** book two test students in neighbouring slots of the test block. On the admin page, **Lose slots…** for the first one's slot and the one before it → the preview lists both moves → confirm. Within 30 s the kiosk shows the new order (the lost slots read Blocked, the moved tiles say **MOVED**), each "slot moved" email arrives, and the cancel link in one of them still cancels that booking.
+- [ ] **Lose slots from the phone:** book two test students in neighbouring slots of the test block. On the admin page, **Block slots…** for the first one's slot and the one before it → the preview lists both moves → confirm. Within 30 s the kiosk shows the new order (the lost slots read Blocked, the moved tiles say **MOVED**), each "slot moved" email arrives, and the cancel link in one of them still cancels that booking.
 - [ ] **Ended tiles:** after a used slot, a no-show and an untouched booking have ended, the kiosk tiles and the booking page show the names with **USED / NO-SHOW / MISSED**.
 - [ ] **Teacher mode is the pause:** enter the passcode on the kiosk during a booked slot and wait out the slot. Re-arm: the tile reads **MISSED**, not NO-SHOW, and no `no_show` row is in the Log.
 - [ ] **Start re-fetch:** while the kiosk shows RESERVED for student 1, move student 2 into that slot from the admin page (swap), then tap **Start my session** right away. The screen says "Checking the schedule…" and re-renders for student 2 instead of starting.
