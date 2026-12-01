@@ -321,20 +321,20 @@ What it does (the page shows one day at a time, from 5 school days back to the e
 
 | You want to… | On the admin page |
 |---|---|
-| Block one slot | Tap **Block** beside it. An empty slot is blocked at once, and the button turns to **Unblock**. If a student is booked there, you first see where they would move; nothing happens until you confirm. |
+| Block one slot | Tap the small switch at the right end of the slot. Green means open; an empty slot is blocked at once and the switch turns red. Tap it again to unblock. If a student is booked there, you first see where they would move; nothing happens until you confirm. |
 | Class time ate some slots (or will) | The block's **Block slots…** → first and last slot, a reason → **Preview** → check who moves where → confirm. The slots are blocked and each booking slides later in the same order; whoever doesn't fit goes to the first open slot of the same block on the next school day they have nothing booked. Each moved student gets an email. |
 | Move one booking, or swap two | Tap the booking → **Move…** → tap the new slot (other days too; slots it can't go to are dimmed) → confirm. Tapping a slot someone else holds offers a swap. |
 | Give a student extra time | Tap an open slot → **Add makeup booking…** → pick the student. The one exception to 1 booking per day. |
 | Cancel a booking | Tap it → **Cancel + email**. |
 | Forgive a no-show | Tap it → **Forgive → mark done** (day stays used) or **→ cancel** (they can book again that day). |
 | Block a day or a block | **Block day** / **Block this block**. If bookings are in the way it lists them and offers **Cancel them and email** or **Leave them**. |
-| Unblock | **Unblock** beside the slot / **Unblock day** / **Unblock** on the block. Nobody who was moved is moved back. |
+| Unblock | The slot's red switch / **Unblock day** / **Unblock** on the block. Nobody who was moved is moved back. |
 
 Every action that emails students tells you who gets what before you confirm, and afterwards says if an email failed. **Sign out** forgets the passcode on that device only; to sign out everywhere, change `adminPasscode` in the Sheet.
 
 Five wrong passcodes lock sign-in for 10 minutes (for everyone, since the backend can't tell devices apart). The Sheet and its Timeshare menu work throughout.
 
-**Blocking from the booking page (teacher mode).** You don't need the admin page just to block or unblock a slot. On the booking page, tap **Teacher** at the very bottom and sign in with the same passcode. A **Block / Unblock** button then appears beside every slot, working exactly as on the admin page, and a bar at the top has **Sign out** and a link to the admin page. Signing in on either page signs you in on both. Students who tap Teacher only get the passcode prompt, and wrong guesses there count towards the same 10-minute lockout.
+**Blocking from the booking page (teacher mode).** You don't need the admin page just to block or unblock a slot. On the booking page, tap **Teacher** at the very bottom and sign in with the same passcode. The same green / red switch then appears on every slot, working exactly as on the admin page, and a bar at the top has **Sign out** and a link to the admin page. Signing in on either page signs you in on both. Students who tap Teacher only get the passcode prompt, and wrong guesses there count towards the same 10-minute lockout.
 
 ---
 
