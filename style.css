@@ -178,22 +178,27 @@ ul.plan { margin: 0 0 10px; padding-left: 20px; }
 ul.plan li { margin: 2px 0; }
 dialog .actions { flex-wrap: wrap; }
 
-/* ---- Block / Unblock toggle beside a slot (rev 1.13): the admin page, and the booking page in teacher mode. ---- */
-.block ol > li.row { display: flex; gap: 6px; align-items: stretch; }
-li.row > .slot { flex: 1 1 auto; width: auto; }
+/* ---- Block / Unblock switch inside a slot (rev 1.13): the admin page, and the
+   booking page in teacher mode. Green, knob right = open for booking; red, knob left = blocked. It is a
+   sibling of the slot (a button can't sit inside a button), laid over the slot's right end. ---- */
+.block ol > li.row { position: relative; }
+li.row:has(> button.toggle) > .slot { padding-right: 62px; }
 button.toggle {
-  flex: none; min-width: 76px; min-height: 40px; padding: 0 8px; border-radius: 8px;
-  background: transparent; color: var(--ink); border: 1px solid var(--edge); font-size: .8rem; font-weight: 600;
+  position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+  width: 40px; min-width: 0; height: 22px; min-height: 0; padding: 0; border: 0; border-radius: 999px;
+  background: #2f9e5e; font-size: 0; color: transparent; transition: background .15s;
 }
-button.toggle:hover { border-color: var(--ink); }
-.toggle-gap { flex: none; width: 76px; }
-/* The booking page's five narrow day columns: a slimmer toggle, and the time may wrap beside it. */
-@media (min-width: 900px) {
-  body:not(.admin) li.row > .slot { min-width: 0; }
-  body:not(.admin) li.row > .slot .t { white-space: normal; }
-  body:not(.admin) button.toggle, body:not(.admin) .toggle-gap { width: 62px; min-width: 62px; padding: 0 4px; font-size: .75rem; }
+button.toggle::before { content: ""; position: absolute; inset: -11px -10px; }           /* a finger-sized target */
+button.toggle::after {
+  content: ""; position: absolute; top: 3px; left: 21px; width: 16px; height: 16px; border-radius: 50%;
+  background: #fff; transition: left .15s;
 }
-button.toggle.on { background: var(--blocked-bg); color: var(--blocked); border-color: var(--blocked); }
+button.toggle.on { background: #d9483b; }
+button.toggle.on::after { left: 3px; }
+button.toggle:disabled { opacity: .45; }
+button.toggle:focus-visible { outline: 3px solid var(--gold); outline-offset: 2px; }
+.slot.blocked + button.toggle { box-shadow: 0 0 0 1px rgba(255, 255, 255, .55); }       /* red on a red slot */
+.toggle-gap { display: none; }
 
 /* ---- Teacher mode on the booking page (rev 1.13) ---- */
 .teacherbar {
